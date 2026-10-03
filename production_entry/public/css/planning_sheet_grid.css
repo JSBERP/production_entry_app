@@ -1,0 +1,56 @@
+/* Planning sheet child tables — single horizontal scroll; header + body stay aligned */
+
+.ps-grid-wrap .form-grid-container {
+	overflow-x: auto;
+	overflow-y: visible;
+	max-width: 100%;
+	width: 100%;
+	-webkit-overflow-scrolling: touch;
+}
+
+/* One scroll container only — nested overflow-x causes header/body drift */
+.ps-grid-wrap .form-grid {
+	overflow-x: visible !important;
+	overflow-y: visible;
+}
+
+.ps-grid-wrap .grid-heading-row {
+	overflow-x: visible !important;
+	overflow-y: visible;
+	min-width: max-content;
+}
+
+.ps-grid-wrap .grid-body,
+.ps-grid-wrap .grid-body .rows,
+.ps-grid-wrap .dt-scrollable {
+	overflow-x: visible !important;
+	overflow-y: visible;
+	min-width: max-content;
+}
+
+.ps-grid-wrap .grid-heading-row .grid-static-col,
+.ps-grid-wrap .grid-body .data-row .col,
+.ps-grid-wrap .grid-body .grid-row .col {
+	box-sizing: border-box;
+	flex-shrink: 0;
+	/* min-width:auto lets a Select size to its longest option and shift the row */
+	min-width: 0;
+	overflow: hidden;
+}
+
+.ps-grid-wrap .grid-heading-row .grid-static-col .static-area,
+.ps-grid-wrap .grid-body .data-row .col .field-area {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.ps-grid-wrap .grid-body .grid-row .col select,
+.ps-grid-wrap .grid-body .grid-row .col input,
+.ps-grid-wrap .grid-body .grid-row .col textarea,
+.ps-grid-wrap .grid-body .grid-row .col .form-control {
+	width: 100% !important;
+	max-width: 100% !important;
+	min-width: 0 !important;
+	field-sizing: fixed;
+}

@@ -1,0 +1,21 @@
+{
+ "creation": "2026-05-19 12:00:00.000000",
+ "doctype": "Page",
+ "modified": "2026-05-19 12:00:00.000000",
+ "module": "Production Planning",
+ "name": "transfer-approval-dashboard",
+ "page_name": "transfer-approval-dashboard",
+ "roles": [
+  {
+   "role": "System Manager"
+  },
+  {
+   "role": "Manufacturing Manager"
+  },
+  {
+   "role": "Manufacturing User"
+  }
+ ],
+ "standard": "Yes",
+ "title": "Transfer Approval"
+}

@@ -1,0 +1,335 @@
+{
+ "app": "production_entry",
+ "charts": [],
+ "content": "[{\"id\":\"pe-desk-h1\",\"source\":\"production_entry_desk\",\"type\":\"header\",\"data\":{\"text\":\" Production Planning \",\"col\":12}},{\"id\":\"pe-desk-queue\",\"source\":\"production_entry_desk\",\"type\":\"custom_block\",\"data\":{\"custom_block_name\":\"production-queue\",\"col\":12}}]",
+ "custom_blocks": [
+  {
+   "custom_block_name": "production-queue",
+   "label": "Production queue"
+  }
+ ],
+ "docstatus": 0,
+ "doctype": "Workspace",
+ "for_user": "",
+ "hide_custom": 0,
+ "icon": "calendar",
+ "idx": 0,
+ "is_hidden": 0,
+ "label": "Production Entry",
+ "links": [
+  {
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "Scheduler pages",
+   "link_count": 0,
+   "onboard": 0,
+   "type": "Card Break"
+  },
+  {
+   "dependencies": "",
+   "hidden": 0,
+   "icon": "gantt",
+   "is_query_report": 0,
+   "label": "Production Board",
+   "link_count": 0,
+   "link_to": "production-board",
+   "link_type": "Page",
+   "onboard": 1,
+   "type": "Link"
+  },
+  {
+   "dependencies": "",
+   "hidden": 0,
+   "icon": "color",
+   "is_query_report": 0,
+   "label": "Color Chart",
+   "link_count": 0,
+   "link_to": "color-chart",
+   "link_type": "Page",
+   "onboard": 1,
+   "type": "Link"
+  },
+  {
+   "dependencies": "",
+   "hidden": 0,
+   "icon": "education",
+   "is_query_report": 0,
+   "label": "Production Learning",
+   "link_count": 0,
+   "link_to": "production-learning",
+   "link_type": "Page",
+   "onboard": 1,
+   "type": "Link"
+  },
+  {
+   "dependencies": "",
+   "hidden": 0,
+   "icon": "truck",
+   "is_query_report": 0,
+   "label": "Despatch Approval",
+   "link_count": 0,
+   "link_to": "despatch-approval-dashboard",
+   "link_type": "Page",
+   "onboard": 1,
+   "type": "Link"
+  },
+  {
+   "dependencies": "",
+   "hidden": 0,
+   "icon": "table",
+   "is_query_report": 0,
+   "label": "Production Table",
+   "link_count": 0,
+   "link_to": "production-table",
+   "link_type": "Page",
+   "onboard": 1,
+   "type": "Link"
+  },
+  {
+   "dependencies": "",
+   "hidden": 0,
+   "icon": "edit",
+   "is_query_report": 0,
+   "label": "GSM Production Entry",
+   "link_count": 0,
+   "link_to": "gsm-production-entry",
+   "link_type": "Page",
+   "onboard": 1,
+   "type": "Link"
+  },
+  {
+   "dependencies": "",
+   "hidden": 0,
+   "icon": "edit",
+   "is_query_report": 0,
+   "label": "Lamination Production Entry",
+   "link_count": 0,
+   "link_to": "lamination-production-entry",
+   "link_type": "Page",
+   "onboard": 0,
+   "type": "Link"
+  },
+  {
+   "dependencies": "",
+   "hidden": 0,
+   "icon": "edit",
+   "is_query_report": 0,
+   "label": "Slitting Production Entry",
+   "link_count": 0,
+   "link_to": "slitting-production-entry",
+   "link_type": "Page",
+   "onboard": 0,
+   "type": "Link"
+  },
+  {
+   "dependencies": "",
+   "hidden": 0,
+   "icon": "edit",
+   "is_query_report": 0,
+   "label": "Rewinding Production Entry",
+   "link_count": 0,
+   "link_to": "rewinding-production-entry",
+   "link_type": "Page",
+   "onboard": 0,
+   "type": "Link"
+  },
+  {
+   "dependencies": "",
+   "hidden": 0,
+   "icon": "edit",
+   "is_query_report": 0,
+   "label": "Sheet Cutting Production Entry",
+   "link_count": 0,
+   "link_to": "sheet-cutting-production-entry",
+   "link_type": "Page",
+   "onboard": 0,
+   "type": "Link"
+  },
+  {
+   "dependencies": "",
+   "hidden": 0,
+   "icon": "edit",
+   "is_query_report": 0,
+   "label": "BOPP Printing Production Entry",
+   "link_count": 0,
+   "link_to": "bopp-printing-production-entry",
+   "link_type": "Page",
+   "onboard": 0,
+   "type": "Link"
+  },
+  {
+   "dependencies": "",
+   "hidden": 0,
+   "icon": "edit",
+   "is_query_report": 0,
+   "label": "Flexo Printing Production Entry",
+   "link_count": 0,
+   "link_to": "flexo-printing-production-entry",
+   "link_type": "Page",
+   "onboard": 0,
+   "type": "Link"
+  },
+  {
+   "dependencies": "",
+   "hidden": 0,
+   "icon": "edit",
+   "is_query_report": 0,
+   "label": "Bag Making Production Entry",
+   "link_count": 0,
+   "link_to": "bag-making-production-entry",
+   "link_type": "Page",
+   "onboard": 0,
+   "type": "Link"
+  },
+  {
+   "dependencies": "",
+   "hidden": 0,
+   "icon": "tick",
+   "is_query_report": 0,
+   "label": "Confirm Orders",
+   "link_count": 0,
+   "link_to": "confirm-orders",
+   "link_type": "Page",
+   "onboard": 1,
+   "type": "Link"
+  },
+  {
+   "dependencies": "",
+   "hidden": 0,
+   "icon": "list",
+   "is_query_report": 0,
+   "label": "Sequence Approval",
+   "link_count": 0,
+   "link_to": "sequence-approval",
+   "link_type": "Page",
+   "onboard": 1,
+   "type": "Link"
+  },
+  {
+   "dependencies": "",
+   "hidden": 0,
+   "icon": "exchange",
+   "is_query_report": 0,
+   "label": "Transfer Approval",
+   "link_count": 0,
+   "link_to": "transfer-approval-dashboard",
+   "link_type": "Page",
+   "onboard": 1,
+   "type": "Link"
+  },
+  {
+   "dependencies": "",
+   "hidden": 0,
+   "icon": "kanban",
+   "is_query_report": 0,
+   "label": "Logistics Kanban",
+   "link_count": 0,
+   "link_to": "logistics-kanban",
+   "link_type": "Page",
+   "onboard": 1,
+   "type": "Link"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "Documents",
+   "link_count": 0,
+   "onboard": 0,
+   "type": "Card Break"
+  },
+  {
+   "dependencies": "",
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "Planning sheet",
+   "link_count": 0,
+   "link_to": "Planning sheet",
+   "link_type": "DocType",
+   "onboard": 0,
+   "type": "Link"
+  },
+  {
+   "dependencies": "",
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "Shaft Production Run",
+   "link_count": 0,
+   "link_to": "Shaft Production Run",
+   "link_type": "DocType",
+   "onboard": 0,
+   "type": "Link"
+  },
+  {
+   "dependencies": "",
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "Roll Production Entry",
+   "link_count": 0,
+   "link_to": "Roll Production Entry",
+   "link_type": "DocType",
+   "onboard": 0,
+   "type": "Link"
+  },
+  {
+   "dependencies": "",
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "Unit Capacity",
+   "link_count": 0,
+   "link_to": "Unit Capacity",
+   "link_type": "DocType",
+   "onboard": 0,
+   "type": "Link"
+  }
+ ],
+ "modified": "2026-04-03 22:30:00.000000",
+ "module": "Production Planning",
+ "name": "Production Entry Desk",
+ "number_cards": [],
+ "owner": "Administrator",
+ "parent_page": "",
+ "public": 1,
+ "quick_lists": [],
+ "restrict_to_domain": "",
+ "roles": [],
+ "sequence_id": 91.0,
+ "shortcuts": [
+  {
+   "label": "Production Board",
+   "link_to": "production-board",
+   "type": "Page"
+  },
+  {
+   "label": "Color Chart",
+   "link_to": "color-chart",
+   "type": "Page"
+  },
+  {
+   "label": "Production Table",
+   "link_to": "production-table",
+   "type": "Page"
+  },
+  {
+   "label": "Confirm Orders",
+   "link_to": "confirm-orders",
+   "type": "Page"
+  },
+  {
+   "label": "Sequence Approval",
+   "link_to": "sequence-approval",
+   "type": "Page"
+  },
+  {
+   "label": "Transfer Approval",
+   "link_to": "transfer-approval-dashboard",
+   "type": "Page"
+  },
+  {
+   "label": "Logistics Kanban",
+   "link_to": "logistics-kanban",
+   "type": "Page"
+  }
+ ],
+ "title": "Production Entry",
+ "type": "Workspace"
+}

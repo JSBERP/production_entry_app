@@ -1,0 +1,259 @@
+{
+ "actions": [],
+ "autoname": "naming_series:",
+ "creation": "2026-07-07 10:00:00.000000",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "naming_series",
+  "run_date",
+  "shift",
+  "custom_unit",
+  "column_break_1",
+  "status",
+  "batch_series_prefix",
+  "zero_production_close",
+  "section_break_reopen",
+  "is_reopen",
+  "reopen_reason",
+  "reopen_remarks",
+  "previous_session",
+  "reused_from_session",
+  "section_break_people",
+  "operator",
+  "supervisor",
+  "coordinator",
+  "section_break_selection",
+  "selection_locked",
+  "locked_jobs",
+  "section_break_audit",
+  "opened_by",
+  "opened_at",
+  "closed_at",
+  "shift_wise_entry"
+ ],
+ "fields": [
+  {
+   "default": "GSM-SS-.YYYY.-",
+   "fieldname": "naming_series",
+   "fieldtype": "Select",
+   "label": "Naming Series",
+   "options": "GSM-SS-.YYYY.-",
+   "reqd": 1
+  },
+  {
+   "fieldname": "run_date",
+   "fieldtype": "Date",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Run Date",
+   "reqd": 1
+  },
+  {
+   "fieldname": "shift",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Shift",
+   "options": "Day Shift\nNight Shift",
+   "reqd": 1
+  },
+  {
+   "fieldname": "custom_unit",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Unit",
+   "reqd": 1
+  },
+  {
+   "fieldname": "column_break_1",
+   "fieldtype": "Column Break"
+  },
+  {
+   "default": "Open",
+   "fieldname": "status",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "label": "Status",
+   "options": "Open\nClosed",
+   "reqd": 1
+  },
+  {
+   "fieldname": "batch_series_prefix",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Batch Series Prefix",
+   "reqd": 1
+  },
+  {
+   "default": "0",
+   "fieldname": "zero_production_close",
+   "fieldtype": "Check",
+   "label": "Zero Production Close",
+   "read_only": 1
+  },
+  {
+   "fieldname": "section_break_reopen",
+   "fieldtype": "Section Break",
+   "label": "Re-open Audit"
+  },
+  {
+   "default": "0",
+   "fieldname": "is_reopen",
+   "fieldtype": "Check",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Is Re-open"
+  },
+  {
+   "fieldname": "reopen_reason",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Re-open Reason",
+   "options": "\nAccidental submit\nMissed rolls / incomplete entry\nWrong data entered\nOther"
+  },
+  {
+   "fieldname": "reopen_remarks",
+   "fieldtype": "Small Text",
+   "label": "Re-open Remarks"
+  },
+  {
+   "fieldname": "previous_session",
+   "fieldtype": "Link",
+   "label": "Previous Session",
+   "options": "GSM Shift Session",
+   "read_only": 1
+  },
+  {
+   "fieldname": "reused_from_session",
+   "fieldtype": "Link",
+   "label": "Reused From Session",
+   "options": "GSM Shift Session",
+   "read_only": 1
+  },
+  {
+   "fieldname": "section_break_people",
+   "fieldtype": "Section Break",
+   "label": "People"
+  },
+  {
+   "fieldname": "operator",
+   "fieldtype": "Link",
+   "ignore_user_permissions": 1,
+   "label": "Operator",
+   "options": "Employee",
+   "reqd": 1
+  },
+  {
+   "fieldname": "supervisor",
+   "fieldtype": "Link",
+   "ignore_user_permissions": 1,
+   "label": "Supervisor",
+   "options": "Employee",
+   "reqd": 1
+  },
+  {
+   "fieldname": "coordinator",
+   "fieldtype": "Link",
+   "ignore_user_permissions": 1,
+   "label": "Co-ordinator",
+   "options": "Employee"
+  },
+  {
+   "fieldname": "section_break_selection",
+   "fieldtype": "Section Break",
+   "label": "Job Selection"
+  },
+  {
+   "default": "0",
+   "fieldname": "selection_locked",
+   "fieldtype": "Check",
+   "label": "Selection Locked"
+  },
+  {
+   "fieldname": "locked_jobs",
+   "fieldtype": "Table",
+   "label": "Locked Jobs",
+   "options": "GSM Shift Session Job"
+  },
+  {
+   "fieldname": "section_break_audit",
+   "fieldtype": "Section Break",
+   "label": "Audit"
+  },
+  {
+   "fieldname": "opened_by",
+   "fieldtype": "Link",
+   "label": "Opened By",
+   "options": "User",
+   "read_only": 1
+  },
+  {
+   "fieldname": "opened_at",
+   "fieldtype": "Datetime",
+   "label": "Opened At",
+   "read_only": 1
+  },
+  {
+   "fieldname": "closed_at",
+   "fieldtype": "Datetime",
+   "label": "Closed At",
+   "read_only": 1
+  },
+  {
+   "fieldname": "shift_wise_entry",
+   "fieldtype": "Data",
+   "label": "Shift Wise Entry",
+   "read_only": 1
+  }
+ ],
+ "index_web_pages_for_search": 1,
+ "links": [],
+ "modified": "2026-09-01 12:00:00.000000",
+ "module": "Production Planning",
+ "name": "GSM Shift Session",
+ "naming_rule": "By \"Naming Series\" field",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "delete": 1,
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager",
+   "share": 1,
+   "write": 1
+  },
+  {
+   "create": 1,
+   "delete": 1,
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "Manufacturing Manager",
+   "share": 1,
+   "write": 1
+  },
+  {
+   "create": 1,
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "Manufacturing User",
+   "write": 1
+  }
+ ],
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": [],
+ "track_changes": 1
+}

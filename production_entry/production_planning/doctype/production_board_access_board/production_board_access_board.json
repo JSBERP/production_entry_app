@@ -1,0 +1,456 @@
+{
+ "actions": [],
+ "creation": "2026-06-15 16:00:00.000000",
+ "doctype": "DocType",
+ "editable_grid": 1,
+ "engine": "InnoDB",
+ "field_order": [
+  "board",
+  "w_cut_d_cut_company",
+  "section_freeze_pb",
+  "freeze_maintenance",
+  "freeze_transfer",
+  "freeze_despatch",
+  "freeze_arrangement",
+  "freeze_assign_shift",
+  "freeze_sync_spr",
+  "freeze_merge",
+  "freeze_reorder",
+  "column_break_pb_2",
+  "freeze_production_plan",
+  "freeze_spr_wo",
+  "section_freeze_cc",
+  "freeze_cc_kanban",
+  "freeze_cc_matrix",
+  "freeze_cc_unit",
+  "freeze_cc_plan",
+  "freeze_cc_clear",
+  "freeze_cc_emergency_reset",
+  "freeze_cc_sort_info",
+  "column_break_cc_2",
+  "freeze_cc_auto_alloc",
+  "freeze_cc_pull_orders",
+  "freeze_cc_push_to_board",
+  "freeze_cc_move_to_plan",
+  "freeze_cc_rescue_orders",
+  "freeze_cc_sync_plan_codes",
+  "freeze_cc_confirmed_orders",
+  "freeze_cc_approval_dashboard",
+  "section_freeze_gsm",
+  "freeze_gsm_unit",
+  "freeze_gsm_date",
+  "freeze_gsm_shift",
+  "freeze_gsm_start_shift",
+  "freeze_gsm_mixing_sheet",
+  "freeze_gsm_add_row",
+  "freeze_gsm_remove_row",
+  "column_break_gsm_2",
+  "freeze_gsm_submit",
+  "freeze_gsm_tools",
+  "freeze_gsm_shaft_details",
+  "freeze_gsm_summary",
+  "freeze_gsm_shift_entries",
+  "freeze_gsm_clear_entries",
+  "freeze_gsm_prev_shift",
+  "section_freeze_logistics",
+  "freeze_logistics_transfer",
+  "freeze_logistics_despatch",
+  "freeze_logistics_filters",
+  "freeze_logistics_transfer_approvals",
+  "freeze_logistics_despatch_approvals",
+  "section_freeze_transfer_appr",
+  "freeze_transfer_approve",
+  "freeze_transfer_reject",
+  "freeze_transfer_refresh",
+  "section_freeze_despatch_appr",
+  "freeze_despatch_approve",
+  "freeze_despatch_reject",
+  "freeze_despatch_refresh"
+ ],
+ "fields": [
+  {
+   "fieldname": "board",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "label": "Board (Page ID)",
+   "options": "production-board|Production Board (Kanban)\nprinting-order-board|Printing Order Board\nlamination-board|Lamination Board\nslitting-board|Slitting Board\nslitting-order-table|Slitting Order Table\nrewinding-board|Rewinding Board\nsheet-cutting-board|Sheet Cutting Board\nprinted-bopp-film-board|Printed BOPP Film Board\nbox-bag-board|Box Bag Board\nw-cut-d-cut-board|W-Cut / D-Cut Board\ncolor-chart|Color Chart\nconfirm-orders|Confirm Orders\nplanning|Planning\ngsm-production-entry|GSM Production Entry\nlamination-production-entry|Lamination Production Entry\nslitting-production-entry|Slitting Production Entry\nrewinding-production-entry|Rewinding Production Entry\nsheet-cutting-production-entry|Sheet Cutting Production Entry\nbopp-printing-production-entry|BOPP Printing Production Entry\nflexo-printing-production-entry|Flexo Printing Production Entry\nbag-making-production-entry|Bag Making Production Entry\nlogistics-kanban|Logistics Kanban\ntransfer-approval-dashboard|Transfer Approval\ndespatch-approval-dashboard|Despatch Approval\nproduction-learning|Production Learning",
+   "reqd": 1
+  },
+  {
+   "default": "Both",
+   "depends_on": "eval:((doc.board || '').split('|')[0].trim().toLowerCase().replace(/\\s+/g, '-').replace(/_/g, '-')) === 'w-cut-d-cut-board'",
+   "description": "W CUT / D CUT only — limits which company the operator can view (JVE or VTP). Choose Both when the user works across companies.",
+   "fieldname": "w_cut_d_cut_company",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "label": "Company (W/D Cut)",
+   "options": "JVE\nVTP\nBoth"
+  },
+  {
+   "depends_on": "eval:['production-board','production-table','printing-order-board','lamination-board','slitting-board','rewinding-board','sheet-cutting-board','printed-bopp-film-board','box-bag-board','w-cut-d-cut-board'].includes(((doc.board || '').split('|')[0].trim().toLowerCase().replace(/\\s+/g, '-').replace(/_/g, '-')))",
+   "fieldname": "section_freeze_pb",
+   "fieldtype": "Section Break",
+   "label": "Production Board / Table — Freeze (- PB)"
+  },
+  {
+   "default": "0",
+   "fieldname": "freeze_maintenance",
+   "fieldtype": "Check",
+   "in_list_view": 1,
+   "label": "Maintenance - PB"
+  },
+  {
+   "default": "0",
+   "fieldname": "freeze_transfer",
+   "fieldtype": "Check",
+   "in_list_view": 1,
+   "label": "Transfer - PB"
+  },
+  {
+   "default": "0",
+   "fieldname": "freeze_despatch",
+   "fieldtype": "Check",
+   "in_list_view": 1,
+   "label": "Despatch - PB"
+  },
+  {
+   "default": "0",
+   "fieldname": "freeze_arrangement",
+   "fieldtype": "Check",
+   "label": "Arrangement - PB"
+  },
+  {
+   "default": "0",
+   "fieldname": "freeze_assign_shift",
+   "fieldtype": "Check",
+   "label": "Assign Shift - PB"
+  },
+  {
+   "default": "0",
+   "fieldname": "freeze_sync_spr",
+   "fieldtype": "Check",
+   "label": "Sync SPR - PB"
+  },
+  {
+   "default": "0",
+   "fieldname": "freeze_merge",
+   "fieldtype": "Check",
+   "label": "Merge - PB"
+  },
+  {
+   "default": "0",
+   "fieldname": "freeze_reorder",
+   "fieldtype": "Check",
+   "label": "Reorder - PB"
+  },
+  {
+   "fieldname": "column_break_pb_2",
+   "fieldtype": "Column Break"
+  },
+  {
+   "default": "0",
+   "depends_on": "eval:['production-board','production-table'].includes(((doc.board || '').split('|')[0].trim().toLowerCase().replace(/\\s+/g, '-').replace(/_/g, '-')))",
+   "description": "Freeze Production Plan column (View / create PP) on Production Table.",
+   "fieldname": "freeze_production_plan",
+   "fieldtype": "Check",
+   "in_list_view": 1,
+   "label": "Production Plan - PB"
+  },
+  {
+   "default": "0",
+   "depends_on": "eval:['production-board','production-table'].includes(((doc.board || '').split('|')[0].trim().toLowerCase().replace(/\\s+/g, '-').replace(/_/g, '-')))",
+   "description": "Freeze SPR / WO column (New SPR / View SPR) on Production Table.",
+   "fieldname": "freeze_spr_wo",
+   "fieldtype": "Check",
+   "in_list_view": 1,
+   "label": "SPR / WO - PB"
+  },
+  {
+   "depends_on": "eval:((doc.board || '').split('|')[0].trim().toLowerCase().replace(/\\s+/g, '-').replace(/_/g, '-')) === 'color-chart'",
+   "fieldname": "section_freeze_cc",
+   "fieldtype": "Section Break",
+   "label": "Color Chart — Freeze (- CC)"
+  },
+  {
+   "default": "0",
+   "fieldname": "freeze_cc_kanban",
+   "fieldtype": "Check",
+   "label": "Kanban - CC"
+  },
+  {
+   "default": "0",
+   "fieldname": "freeze_cc_matrix",
+   "fieldtype": "Check",
+   "label": "Matrix - CC"
+  },
+  {
+   "default": "0",
+   "fieldname": "freeze_cc_unit",
+   "fieldtype": "Check",
+   "label": "Unit - CC"
+  },
+  {
+   "default": "0",
+   "fieldname": "freeze_cc_plan",
+   "fieldtype": "Check",
+   "label": "Plan - CC"
+  },
+  {
+   "default": "0",
+   "fieldname": "freeze_cc_clear",
+   "fieldtype": "Check",
+   "label": "Clear - CC"
+  },
+  {
+   "default": "0",
+   "fieldname": "freeze_cc_emergency_reset",
+   "fieldtype": "Check",
+   "label": "Emergency Reset - CC"
+  },
+  {
+   "default": "0",
+   "fieldname": "freeze_cc_sort_info",
+   "fieldtype": "Check",
+   "label": "Sort Info - CC"
+  },
+  {
+   "fieldname": "column_break_cc_2",
+   "fieldtype": "Column Break"
+  },
+  {
+   "default": "0",
+   "fieldname": "freeze_cc_auto_alloc",
+   "fieldtype": "Check",
+   "label": "Auto Alloc - CC"
+  },
+  {
+   "default": "0",
+   "fieldname": "freeze_cc_pull_orders",
+   "fieldtype": "Check",
+   "label": "Pull Orders - CC"
+  },
+  {
+   "default": "0",
+   "fieldname": "freeze_cc_push_to_board",
+   "fieldtype": "Check",
+   "label": "Push to Board - CC"
+  },
+  {
+   "default": "0",
+   "fieldname": "freeze_cc_move_to_plan",
+   "fieldtype": "Check",
+   "label": "Move to Plan - CC"
+  },
+  {
+   "default": "0",
+   "fieldname": "freeze_cc_rescue_orders",
+   "fieldtype": "Check",
+   "label": "Rescue Orders - CC"
+  },
+  {
+   "default": "0",
+   "fieldname": "freeze_cc_sync_plan_codes",
+   "fieldtype": "Check",
+   "label": "Sync Plan Codes - CC"
+  },
+  {
+   "default": "0",
+   "fieldname": "freeze_cc_confirmed_orders",
+   "fieldtype": "Check",
+   "label": "Confirmed Orders - CC"
+  },
+  {
+   "default": "0",
+   "fieldname": "freeze_cc_approval_dashboard",
+   "fieldtype": "Check",
+   "label": "Approval Dashboard - CC"
+  },
+  {
+   "depends_on": "eval:['gsm-production-entry','lamination-production-entry','slitting-production-entry','rewinding-production-entry','sheet-cutting-production-entry','bopp-printing-production-entry','flexo-printing-production-entry','bag-making-production-entry'].includes(((doc.board || '').split('|')[0].trim().toLowerCase().replace(/\\s+/g, '-').replace(/_/g, '-')))",
+   "fieldname": "section_freeze_gsm",
+   "fieldtype": "Section Break",
+   "label": "GSM Production Entry — Freeze (- GSM)"
+  },
+  {
+   "default": "0",
+   "fieldname": "freeze_gsm_unit",
+   "fieldtype": "Check",
+   "label": "Unit - GSM"
+  },
+  {
+   "default": "0",
+   "fieldname": "freeze_gsm_date",
+   "fieldtype": "Check",
+   "label": "Planned Date - GSM"
+  },
+  {
+   "default": "0",
+   "fieldname": "freeze_gsm_shift",
+   "fieldtype": "Check",
+   "label": "Shift - GSM"
+  },
+  {
+   "default": "0",
+   "fieldname": "freeze_gsm_start_shift",
+   "fieldtype": "Check",
+   "label": "Start Shift - GSM"
+  },
+  {
+   "default": "0",
+   "fieldname": "freeze_gsm_mixing_sheet",
+   "fieldtype": "Check",
+   "label": "Mixing Sheet - GSM"
+  },
+  {
+   "default": "0",
+   "fieldname": "freeze_gsm_add_row",
+   "fieldtype": "Check",
+   "label": "Add Roll Row - GSM"
+  },
+  {
+   "default": "0",
+   "fieldname": "freeze_gsm_remove_row",
+   "fieldtype": "Check",
+   "label": "Remove Row - GSM"
+  },
+  {
+   "fieldname": "column_break_gsm_2",
+   "fieldtype": "Column Break"
+  },
+  {
+   "default": "0",
+   "fieldname": "freeze_gsm_submit",
+   "fieldtype": "Check",
+   "label": "Submit Entry - GSM"
+  },
+  {
+   "default": "0",
+   "fieldname": "freeze_gsm_tools",
+   "fieldtype": "Check",
+   "label": "Tools - GSM"
+  },
+  {
+   "default": "0",
+   "fieldname": "freeze_gsm_shaft_details",
+   "fieldtype": "Check",
+   "label": "Shaft Details - GSM"
+  },
+  {
+   "default": "0",
+   "fieldname": "freeze_gsm_summary",
+   "fieldtype": "Check",
+   "label": "Summary Tab - GSM"
+  },
+  {
+   "default": "0",
+   "fieldname": "freeze_gsm_shift_entries",
+   "fieldtype": "Check",
+   "label": "Shift Entries Tab - GSM"
+  },
+  {
+   "default": "0",
+   "fieldname": "freeze_gsm_clear_entries",
+   "fieldtype": "Check",
+   "label": "Clear Entries - GSM"
+  },
+  {
+   "default": "0",
+   "fieldname": "freeze_gsm_prev_shift",
+   "fieldtype": "Check",
+   "label": "Prev Shift Tab - GSM"
+  },
+  {
+   "depends_on": "eval:((doc.board || '').split('|')[0].trim().toLowerCase().replace(/\\s+/g, '-').replace(/_/g, '-')) === 'logistics-kanban'",
+   "fieldname": "section_freeze_logistics",
+   "fieldtype": "Section Break",
+   "label": "Logistics Kanban — Freeze (- LK)"
+  },
+  {
+   "default": "0",
+   "fieldname": "freeze_logistics_transfer",
+   "fieldtype": "Check",
+   "label": "Transfer Mode - LK"
+  },
+  {
+   "default": "0",
+   "fieldname": "freeze_logistics_despatch",
+   "fieldtype": "Check",
+   "label": "Despatch Mode - LK"
+  },
+  {
+   "default": "0",
+   "fieldname": "freeze_logistics_filters",
+   "fieldtype": "Check",
+   "label": "Filters / Apply - LK"
+  },
+  {
+   "default": "0",
+   "fieldname": "freeze_logistics_transfer_approvals",
+   "fieldtype": "Check",
+   "label": "Transfer Approvals Link - LK"
+  },
+  {
+   "default": "0",
+   "fieldname": "freeze_logistics_despatch_approvals",
+   "fieldtype": "Check",
+   "label": "Despatch Approvals Link - LK"
+  },
+  {
+   "depends_on": "eval:((doc.board || '').split('|')[0].trim().toLowerCase().replace(/\\s+/g, '-').replace(/_/g, '-')) === 'transfer-approval-dashboard'",
+   "fieldname": "section_freeze_transfer_appr",
+   "fieldtype": "Section Break",
+   "label": "Transfer Approval — Freeze (- TA)"
+  },
+  {
+   "default": "0",
+   "fieldname": "freeze_transfer_approve",
+   "fieldtype": "Check",
+   "label": "Approve - TA"
+  },
+  {
+   "default": "0",
+   "fieldname": "freeze_transfer_reject",
+   "fieldtype": "Check",
+   "label": "Reject - TA"
+  },
+  {
+   "default": "0",
+   "fieldname": "freeze_transfer_refresh",
+   "fieldtype": "Check",
+   "label": "Refresh - TA"
+  },
+  {
+   "depends_on": "eval:((doc.board || '').split('|')[0].trim().toLowerCase().replace(/\\s+/g, '-').replace(/_/g, '-')) === 'despatch-approval-dashboard'",
+   "fieldname": "section_freeze_despatch_appr",
+   "fieldtype": "Section Break",
+   "label": "Despatch Approval — Freeze (- DA)"
+  },
+  {
+   "default": "0",
+   "fieldname": "freeze_despatch_approve",
+   "fieldtype": "Check",
+   "label": "Approve - DA"
+  },
+  {
+   "default": "0",
+   "fieldname": "freeze_despatch_reject",
+   "fieldtype": "Check",
+   "label": "Reject - DA"
+  },
+  {
+   "default": "0",
+   "fieldname": "freeze_despatch_refresh",
+   "fieldtype": "Check",
+   "label": "Refresh - DA"
+  }
+ ],
+ "istable": 1,
+ "modified": "2026-08-21 15:10:00.000000",
+ "module": "Production Planning",
+ "name": "Production Board Access Board",
+ "owner": "Administrator",
+ "permissions": [],
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": []
+}

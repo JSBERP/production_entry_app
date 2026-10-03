@@ -1,0 +1,122 @@
+{
+ "actions": [],
+ "autoname": "field:user",
+ "creation": "2026-06-15 16:00:00.000000",
+ "doctype": "DocType",
+ "editable_grid": 1,
+ "engine": "InnoDB",
+ "field_order": [
+  "section_user",
+  "user",
+  "user_full_name",
+  "active",
+  "column_break_1",
+  "date_mode",
+  "date_window_days",
+  "section_break_units",
+  "allowed_units",
+  "section_break_boards",
+  "allowed_boards"
+ ],
+ "fields": [
+  {
+   "fieldname": "section_user",
+   "fieldtype": "Section Break",
+   "label": "User & schedule"
+  },
+  {
+   "fieldname": "user",
+   "fieldtype": "Link",
+   "in_list_view": 1,
+   "label": "User (login email)",
+   "options": "User",
+   "reqd": 1,
+   "unique": 1
+  },
+  {
+   "fetch_from": "user.full_name",
+   "fieldname": "user_full_name",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Full name",
+   "read_only": 1
+  },
+  {
+   "default": "1",
+   "fieldname": "active",
+   "fieldtype": "Check",
+   "in_list_view": 1,
+   "label": "Active"
+  },
+  {
+   "fieldname": "column_break_1",
+   "fieldtype": "Column Break"
+  },
+  {
+   "default": "Today",
+   "fieldname": "date_mode",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "label": "Date Mode",
+   "options": "Today\nLast 24 Hours\nLast N Days\nUnlimited",
+   "reqd": 1
+  },
+  {
+   "default": "1",
+   "depends_on": "eval:doc.date_mode=='Last N Days'",
+   "fieldname": "date_window_days",
+   "fieldtype": "Int",
+   "label": "Date Window (Days)"
+  },
+  {
+   "fieldname": "section_break_units",
+   "fieldtype": "Section Break",
+   "label": "Allowed units (workstations)"
+  },
+  {
+   "fieldname": "allowed_units",
+   "fieldtype": "Table MultiSelect",
+   "label": "Allowed Units",
+   "options": "Production Board Access Unit",
+   "description": "Workstations this user may view. Many users can share the same unit (e.g. Unit 1 day shift + Unit 1 night shift). Same list applies to board and table views."
+  },
+  {
+   "fieldname": "section_break_boards",
+   "fieldtype": "Section Break",
+   "label": "Boards & frozen actions"
+  },
+  {
+   "fieldname": "allowed_boards",
+   "fieldtype": "Table",
+   "label": "Allowed Boards",
+   "options": "Production Board Access Board",
+   "description": "One row per board (page id). Table views inherit board access automatically. Freeze checkboxes are marked - PB / - CC / - GSM / - LK / - TA / - DA for the matching screen."
+  }
+ ],
+ "links": [],
+ "modified": "2026-08-21 12:30:00.000000",
+ "module": "Production Planning",
+ "name": "Production Board Access",
+ "naming_rule": "By fieldname",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "delete": 1,
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager",
+   "share": 1,
+   "write": 1
+  }
+ ],
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": [],
+ "title_field": "user_full_name",
+ "track_changes": 1
+}
