@@ -10,6 +10,12 @@ import frappe
 from frappe import _
 from frappe.utils import cint, flt, getdate, now_datetime
 
+from production_entry.production_planning.loading_session import (
+	LOAD_VALUE_FIELDS,
+	ensure_loading_fields,
+	log_removed_roll,
+	public_session_from_row,
+)
 from production_entry.production_planning.scheduler_api import (
 	MOVEMENT_DESPATCH,
 	get_color_chart_data,
@@ -635,6 +641,7 @@ def get_despatch_company_cards(
 	order_code=None,
 ):
 	"""Company cards for despatch mode with pending/approved approval chips."""
+	ensure_loading_fields()
 	fc = _cstr(from_company)
 	companies = get_logistics_companies()
 	oc = _cstr(order_code).strip().lower()
@@ -656,6 +663,9 @@ def get_despatch_company_cards(
 			approval_fields.append("custom_delivery_notes")
 		if _has_da_lane_date_field():
 			approval_fields.append("custom_despatch_lane_date")
+		for load_fn in LOAD_VALUE_FIELDS:
+			if frappe.db.has_column("Despatch Approval", load_fn):
+				approval_fields.append(load_fn)
 		approvals = frappe.get_all(
 			"Despatch Approval",
 			filters=filters,
@@ -822,6 +832,7 @@ def get_despatch_company_cards(
 					"driver": transport.get("driver") or "",
 					"driver_name": transport.get("driver_name") or transport.get("driver") or "",
 					"driver_ph_no": transport.get("driver_ph_no") or "",
+					"load_session": public_session_from_row(da),
 				}
 			)
 		pending = [a for a in enriched if a["status"] in ("Pending Approval", "Draft")]
@@ -2029,6 +2040,13 @@ def record_despatch_club_scan(name=None, barcode=None, confirm_unscan=0):
 			}
 		found.custom_scanned = 0
 		da.save(ignore_permissions=True)
+		log_removed_roll(
+			"Despatch Approval",
+			da.name,
+			batch,
+			party_code=_cstr(found.party_code),
+			item_code=_cstr(getattr(found, "item_code", None) or ""),
+		)
 		_zero_despatch_batch_on_delivery_notes(da, batch)
 		frappe.db.commit()
 		detail = get_despatch_approval_club_detail(name)

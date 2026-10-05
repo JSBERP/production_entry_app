@@ -10,6 +10,7 @@ import frappe
 from frappe import _
 from frappe.utils import cint, flt, getdate, now_datetime
 
+from production_entry.production_planning.loading_session import log_removed_roll
 from production_entry.production_planning.scheduler_api import (
 	PLANNING_MOVEMENT_TYPE_FIELD,
 	_expand_spr_name_tokens,
@@ -2649,6 +2650,17 @@ def record_transfer_barcode_scan(stock_entry, barcode, confirm_unscan=0):
 		frappe.db.set_value("Stock Entry Detail", match.name, updates, update_modified=False)
 	if flt(match.qty) != approved_qty:
 		frappe.db.set_value("Stock Entry Detail", match.name, "qty", approved_qty, update_modified=False)
+
+	if cint(confirm_unscan):
+		order_fn = _stock_entry_order_code_fieldname()
+		order_code = _cstr(se.get(order_fn)) if order_fn else ""
+		log_removed_roll(
+			"Stock Entry",
+			se.name,
+			batch_label,
+			party_code=order_code,
+			item_code=_cstr(match.item_code),
+		)
 
 	return {
 		"ok": True,
