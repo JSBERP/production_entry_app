@@ -50,7 +50,7 @@ app_include_js = [
 	# Logistics Kanban transfer scan beeps (duplicate / wrong roll) — after Vue bundle.
 	"/assets/production_entry/js/logistics_kanban_scan_audio.js?v=20261128seenfix1",
 	# Live proper-case while typing (whitelist masters/names only — not SPR/Stock Entry).
-	"/assets/production_entry/js/pe_live_proper_case.js?v=20261116proper3",
+	"/assets/production_entry/js/pe_live_proper_case.js?v=20261130proper4",
 	# Trail Order Raw Material picker (overrides bundled spr_trial_smart_bom.js).
 	"/assets/production_entry/js/spr_trial_smart_bom.js?v=20261123rmopt1",
 	"/assets/production_entry/js/spr_trial_order_dialog.js?v=20261126nomodule2",
@@ -208,23 +208,52 @@ override_doctype_class = {
 # ---------------
 # Hook on document methods and events
 
-# Proper-case is LIVE-WHILE-TYPING via pe_live_proper_case.js (not validate/save).
-# Server module kept for preview API only — no doc_events validate rewrite.
+# Proper-case: live typing (JS) + draft validate whitelist (text_case_validation).
+_PE_TITLE_CASE = "production_entry.production_planning.text_case_validation.apply_title_case_to_doc"
 
 _DESIGN_MASTER_HOOKS = {
     "before_save": "production_entry.production_planning.design_verification.design_master_hooks.run_design_verification",
     "on_update": "production_entry.production_planning.design_verification.design_master_hooks.run_design_verification",
+    "validate": _PE_TITLE_CASE,
 }
 
 doc_events = {
+    "Customer": {"validate": _PE_TITLE_CASE},
+    "Supplier": {"validate": _PE_TITLE_CASE},
+    "Address": {"validate": _PE_TITLE_CASE},
+    "Contact": {"validate": _PE_TITLE_CASE},
+    "Item": {"validate": _PE_TITLE_CASE},
+    "Quality Master": {"validate": _PE_TITLE_CASE},
+    "Colour Master": {"validate": _PE_TITLE_CASE},
+    "Batch": {"validate": _PE_TITLE_CASE},
+    "Clubbing Sheet": {
+        "validate": _PE_TITLE_CASE,
+        "before_save": "production_entry.production_planning.clubbing_sheet_hooks.clubbing_sheet_before_save",
+        "on_update": "production_entry.production_planning.clubbing_sheet_hooks.clubbing_sheet_on_update",
+        "before_submit": "production_entry.production_planning.clubbing_sheet_hooks.clubbing_sheet_before_submit",
+        "on_cancel": "production_entry.production_planning.clubbing_sheet_hooks.clubbing_sheet_on_cancel",
+        "on_trash": "production_entry.production_planning.clubbing_sheet_hooks.clubbing_sheet_on_trash",
+    },
+    "Quotation": {"validate": _PE_TITLE_CASE},
+    "Sales Invoice": {"validate": _PE_TITLE_CASE},
+    "Delivery Note": {"validate": _PE_TITLE_CASE},
+    "Purchase Receipt": {"validate": _PE_TITLE_CASE},
+    "Purchase Invoice": {"validate": _PE_TITLE_CASE},
+    "Supplier Quotation": {"validate": _PE_TITLE_CASE},
     "Sales Order": {
-        "validate": "production_entry.production_planning.sales_order_quotation_limit.sales_order_validate",
+        "validate": [
+            _PE_TITLE_CASE,
+            "production_entry.production_planning.sales_order_quotation_limit.sales_order_validate",
+        ],
         "before_submit": "production_entry.production_planning.sales_order_quotation_limit.sales_order_before_submit",
         "on_submit": "production_entry.production_planning.scheduler_api.auto_create_planning_sheet",
     },
     "Planning sheet": {
         "before_validate": "production_entry.production_planning.scheduler_hooks.planning_sheet_before_validate",
-        "validate": "production_entry.production_planning.scheduler_hooks.planning_sheet_validate_combined",
+        "validate": [
+            _PE_TITLE_CASE,
+            "production_entry.production_planning.scheduler_hooks.planning_sheet_validate_combined",
+        ],
         "before_save": "production_entry.production_planning.scheduler_hooks.planning_sheet_allocate_unit",
         "on_update": "production_entry.production_planning.scheduler_hooks.planning_sheet_on_update",
         "on_submit": "production_entry.production_planning.scheduler_hooks.planning_sheet_update_queue",
@@ -269,13 +298,6 @@ doc_events = {
     },
     "Design Master": _DESIGN_MASTER_HOOKS,
     "DESIGN MASTER": _DESIGN_MASTER_HOOKS,
-    "Clubbing Sheet": {
-        "before_save": "production_entry.production_planning.clubbing_sheet_hooks.clubbing_sheet_before_save",
-        "on_update": "production_entry.production_planning.clubbing_sheet_hooks.clubbing_sheet_on_update",
-        "before_submit": "production_entry.production_planning.clubbing_sheet_hooks.clubbing_sheet_before_submit",
-        "on_cancel": "production_entry.production_planning.clubbing_sheet_hooks.clubbing_sheet_on_cancel",
-        "on_trash": "production_entry.production_planning.clubbing_sheet_hooks.clubbing_sheet_on_trash",
-    },
     "ToDo": {
         "after_insert": "production_entry.production_planning.quotation_assign_share.on_todo_after_insert",
         "on_update": "production_entry.production_planning.quotation_assign_share.on_todo_on_update",

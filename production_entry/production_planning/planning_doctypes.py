@@ -85,6 +85,15 @@ LEGACY_PLANNING_UNIT_ALIASES = {
     LEGACY_BOX_BAG_UNIT_L2: BOX_BAG_UNIT_L2,
     "L1 LEADER OYANG": BOX_BAG_UNIT_L1,
     "L2 LEADER ZX": BOX_BAG_UNIT_L2,
+    # All-caps fabric units → canonical Proper Case (scripts match via normalize)
+    "UNIT 1": "Unit 1",
+    "UNIT 2": "Unit 2",
+    "UNIT 3": "Unit 3",
+    "UNIT 4": "Unit 4",
+    "unit 1": "Unit 1",
+    "unit 2": "Unit 2",
+    "unit 3": "Unit 3",
+    "unit 4": "Unit 4",
 }
 
 # Unit number / alpha code embedded in batch/order codes at position 2.

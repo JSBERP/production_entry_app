@@ -92,6 +92,11 @@ TITLE_CASE_FIELDS: dict[str, frozenset[str]] = {
 			"description",
 		}
 	),
+	# Batch / planning display labels (never item_code / batch_id)
+	"Batch": frozenset({"custom_quality", "custom_colour", "description"}),
+	"Planning sheet": frozenset({"customer", "remarks", "description", "notes"}),
+	"Planning Table": frozenset({"quality", "color", "custom_quality"}),
+	"Planning sheet Item": frozenset({"quality", "color", "custom_quality"}),
 	# Transaction headers — only display/name/remarks (never item codes / scan fields)
 	"Quotation": frozenset({"customer_name", "title", "order_lost_reason", "enq_det"}),
 	"Sales Order": frozenset({"customer_name", "title", "po_no", "named_place"}),
@@ -245,6 +250,27 @@ def apply_title_case_to_doc(doc, method=None):
 		if new_val != raw:
 			doc.set(fieldname, new_val)
 			changed = True
+
+	# Planning sheet: also Proper-Case board / items quality & color (draft only)
+	if doctype == "Planning sheet":
+		for table_field, child_dt in (
+			("planned_items", "Planning Table"),
+			("items", "Planning sheet Item"),
+		):
+			child_allowed = TITLE_CASE_FIELDS.get(child_dt) or frozenset()
+			if not child_allowed:
+				continue
+			for row in doc.get(table_field) or []:
+				for fieldname in child_allowed:
+					if not hasattr(row, fieldname):
+						continue
+					raw = getattr(row, fieldname, None)
+					if raw in (None, "") or not isinstance(raw, str):
+						continue
+					new_val = to_proper_case(raw)
+					if new_val != raw:
+						row.set(fieldname, new_val)
+						changed = True
 
 	# Soft log only when something changed (debug trail; no throw)
 	if changed and frappe.conf.get("pe_text_case_debug"):

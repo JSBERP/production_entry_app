@@ -9,7 +9,7 @@
 (function () {
 	"use strict";
 
-	var VERSION = "20261116proper3";
+	var VERSION = "20261130proper4";
 	var KILL_KEY = "pe_disable_live_proper_case";
 
 	var FIELDS_BY_DT = {
@@ -28,6 +28,10 @@
 		"Colour Master": ["colour_name", "color_name", "description", "remarks"],
 		"Quality Master": ["quality_name", "description", "remarks"],
 		"Clubbing Sheet": ["driver_name", "transporter_name", "vehicle_owner", "remarks", "notes", "description"],
+		Batch: ["custom_quality", "custom_colour", "description"],
+		"Planning sheet": ["remarks", "description", "notes"],
+		"Planning Table": ["quality", "color", "custom_quality"],
+		"Planning sheet Item": ["quality", "color", "custom_quality"],
 		Quotation: ["customer_name", "title", "order_lost_reason", "enq_det"],
 		"Sales Order": ["customer_name", "title", "po_no", "named_place"],
 		"Sales Invoice": ["customer_name", "title", "remarks", "po_no"],
@@ -64,6 +68,9 @@
 		"quality name": "quality_name",
 		"driver name": "driver_name",
 		"transporter name": "transporter_name",
+		quality: "quality",
+		color: "color",
+		colour: "color",
 	};
 
 	function enabled() {
