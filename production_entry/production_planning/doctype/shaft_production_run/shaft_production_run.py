@@ -4007,9 +4007,10 @@ class ShaftProductionRun(Document):
 
 	def _validate_roll_width_matches_item_code(self):
 		"""Block submit when combination cut width disagrees with FG item_code width (e.g. 58\" row + 63\" item)."""
-		# One in-validate heal pass so Create Entry / GSM drift is corrected before throw.
+		# Heal on draft validate AND while submitting (docstatus may already be 1 in before_submit).
 		try:
-			if cint(getattr(self, "docstatus", 0) or 0) == 0:
+			submitting = self._spr_is_submit_action() or cint(getattr(self, "docstatus", 0) or 0) == 1
+			if cint(getattr(self, "docstatus", 0) or 0) == 0 or submitting:
 				_spr_heal_width_item_wo_alignment(
 					self, persist=bool(self.name), commit=False
 				)
@@ -4018,33 +4019,11 @@ class ShaftProductionRun(Document):
 				frappe.get_traceback(),
 				f"SPR validate width heal:{getattr(self, 'name', '')}",
 			)
-		bad: list[str] = []
-		for row in self.items or []:
-			if not _spr_is_real_roll_item_row(row):
-				continue
-			mismatch = _spr_row_width_item_mismatch(row)
-			if not mismatch:
-				continue
-			# Ignore corrupt tiny widths (data entry noise); real combo cuts are always larger.
-			if flt(mismatch.get("width_inch") or 0) < 5 and flt(mismatch.get("item_width") or 0) >= 20:
-				continue
-			bad.append(
-				_("row {0}: width {1}\" vs item {2} ({3}\")").format(
-					cint(getattr(row, "idx", 0) or 0),
-					flt(mismatch["width_inch"]),
-					mismatch["old_item"],
-					flt(mismatch["item_width"]),
-				)
-			)
-		if bad:
-			frappe.throw(
-				_(
-					"Roll line width does not match item code width: {0}. "
-					"Create Entry must use the FG item for each combination width "
-					"(e.g. 63\"+58\" cannot both use the 63\" item)."
-				).format("; ".join(bad[:12])),
-				title=_("Width / item mismatch"),
-			)
+		from production_entry.production_planning.width_item_guard import (
+			assert_spr_doc_width_item_aligned,
+		)
+
+		assert_spr_doc_width_item_aligned(self)
 
 	def _validate_produced_rows_have_batch_numbers(self):
 		"""Every produced roll line on a batch-managed FG item must have batch_no before submit."""
@@ -4354,6 +4333,7 @@ class ShaftProductionRun(Document):
 		# Auto-heal combo-shaft width↔item drift + WO FG/qty before hard validate (GSM + desk).
 		# Frappe already set docstatus=1 before before_submit — heal while submitting, then
 		# restore submit state after each reload so db_update does not write Draft again.
+		# Heal failures are logged, but remaining mismatches ALWAYS hard-block below.
 		try:
 			if self.name and (
 				getattr(self, "_action", None) == "submit" or cint(self.docstatus) in (0, 1)
@@ -4364,6 +4344,12 @@ class ShaftProductionRun(Document):
 				self._spr_reload_preserving_submit()
 		except Exception:
 			frappe.log_error(frappe.get_traceback(), f"SPR pre-submit width/WO heal:{self.name}")
+		# Hard stop even if heal swallowed an error — never submit mismatched combo cuts.
+		from production_entry.production_planning.width_item_guard import (
+			assert_spr_doc_width_item_aligned,
+		)
+
+		assert_spr_doc_width_item_aligned(self)
 		# Persist wastage + core before submit so GSM path matches desk Client Scripts.
 		# Zero-qty rows (shafts set / recycle checked but qty=0) are auto-repaired.
 		try:
@@ -17665,12 +17651,31 @@ def _repoint_batch_stock_item(batch_no: str, old_item: str, new_item: str) -> di
 		batch_names = frappe.get_all(
 			"Batch", filters={"batch_id": batch_no}, pluck="name", limit_page_length=5
 		) or []
+	new_name = _cstr(frappe.db.get_value("Item", new_item, "item_name") or new_item)
+	batch_updates = {"item": new_item}
+	if frappe.db.has_column("Batch", "item_name"):
+		batch_updates["item_name"] = new_name
+	# Keep Batch design split labels in sync with the new FG name.
+	if " - " in new_name:
+		design_code, design_name = new_name.split(" - ", 1)
+		if frappe.db.has_column("Batch", "custom_design_code"):
+			batch_updates["custom_design_code"] = design_code.strip()
+		if frappe.db.has_column("Batch", "custom_design_name"):
+			batch_updates["custom_design_name"] = design_name.strip()
+	# Prefer item-code width on Batch so width label cannot keep the old parent cut.
+	try:
+		_ng, new_w = parse_item_code(new_item)
+		if flt(new_w) > 0 and frappe.db.has_column("Batch", "custom_width"):
+			batch_updates["custom_width"] = flt(new_w)
+	except Exception:
+		pass
+
 	for bn in batch_names:
 		cur = _cstr(frappe.db.get_value("Batch", bn, "item") or "")
 		if cur and cur != old_item and cur != new_item:
 			# Already pointing elsewhere — still force to correct FG for this repair.
 			pass
-		frappe.db.set_value("Batch", bn, "item", new_item, update_modified=False)
+		frappe.db.set_value("Batch", bn, batch_updates, update_modified=False)
 		out["updated"].append(f"Batch:{bn}")
 
 	warehouses = set()
@@ -17681,7 +17686,6 @@ def _repoint_batch_stock_item(batch_no: str, old_item: str, new_item: str) -> di
 		fields=["name", "parent", "s_warehouse", "t_warehouse"],
 		limit_page_length=500,
 	) or []
-	new_name = _cstr(frappe.db.get_value("Item", new_item, "item_name") or new_item)
 	for sed in sed_rows:
 		frappe.db.set_value(
 			"Stock Entry Detail",

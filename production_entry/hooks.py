@@ -236,7 +236,10 @@ doc_events = {
     },
     "Quotation": {"validate": _PE_TITLE_CASE},
     "Sales Invoice": {"validate": _PE_TITLE_CASE},
-    "Delivery Note": {"validate": _PE_TITLE_CASE},
+    "Delivery Note": {
+        "validate": _PE_TITLE_CASE,
+        "before_submit": "production_entry.production_planning.width_item_guard.delivery_note_before_submit",
+    },
     "Purchase Receipt": {"validate": _PE_TITLE_CASE},
     "Purchase Invoice": {"validate": _PE_TITLE_CASE},
     "Supplier Quotation": {"validate": _PE_TITLE_CASE},

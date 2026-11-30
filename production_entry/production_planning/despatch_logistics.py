@@ -3393,6 +3393,11 @@ def create_despatch_approval_request(from_company=None, lines=None, include_rema
 			).format(shown, more)
 		frappe.throw(_("No eligible rolls with FG stock to request despatch.") + detail)
 
+	# Hard block combo-cut rolls still stamped on the wrong FG item (width ≠ item width).
+	from production_entry.production_planning.width_item_guard import despatch_lines_width_item_guard
+
+	despatch_lines_width_item_guard(built_rows)
+
 	# Optional: top up remaining FG for the *selected* item lines only (not whole order).
 	auto_fg = []
 	if include_remaining_fg:
@@ -3632,6 +3637,14 @@ def approve_despatch_approval(name=None):
 		return {"ok": True, "name": name, "delivery_note": da.delivery_note}
 	if da.status == "Rejected":
 		frappe.throw(_("This despatch was rejected."))
+	from production_entry.production_planning.width_item_guard import despatch_lines_width_item_guard
+
+	despatch_lines_width_item_guard(
+		[
+			{"batch_no": ln.batch_no, "item_code": ln.item_code}
+			for ln in (da.lines or [])
+		]
+	)
 	if _has_da_lane_date_field() and not _cstr(getattr(da, "custom_despatch_lane_date", None)):
 		da.custom_despatch_lane_date = getdate()
 	da.status = "Approved"
