@@ -47,8 +47,31 @@ function noSprMessage() {
 	);
 }
 
-export async function gsmOpenManualJob(ppId, _planningItemNames, unit, runDate, shift, onSuccess) {
-	const sprName = await findSprForGsm(ppId, true, { unit, runDate, shift });
+export async function gsmOpenManualJob(ppId, planningItemNames, unit, runDate, shift, onSuccess) {
+	// Draft SPR for this shift if any; if the order SPR was already submitted,
+	// mint a NEW draft SPR so Manual Job entry can continue (do not reopen submitted).
+	let sprName = await findSprForGsm(ppId, true, { unit, runDate, shift });
+	if (!sprName) {
+		try {
+			const r = await frappe.call({
+				method:
+					"production_entry.production_planning.unified_production_entry_api.ensure_spr_for_manual_job",
+				args: {
+					pp_id: ppId,
+					planning_sheet_item_names: planningItemNames || [],
+					unit: unit || undefined,
+					run_date: runDate || undefined,
+					shift: shift || undefined,
+				},
+				freeze: true,
+				freeze_message: __("Creating SPR for Manual Job…"),
+			});
+			sprName = (r.message || {}).spr_name || "";
+		} catch (e) {
+			frappe.msgprint((e && e.message) || __("Could not create SPR for Manual Job."));
+			return;
+		}
+	}
 	if (!sprName) {
 		noSprMessage();
 		return;
@@ -291,7 +314,186 @@ export async function openGsmRollInputsDialog(sprName) {
 	d.show();
 }
 
-/** Print production label — delegates to shared desk SPR label flow. */
+function _escHtml(s) {
+	return String(s == null ? "" : s)
+		.replace(/&/g, "&amp;")
+		.replace(/</g, "&lt;")
+		.replace(/>/g, "&gt;")
+		.replace(/"/g, "&quot;");
+}
+
+function _isExportLabelSpec(spec, doc) {
+	const fields = (spec && spec.fields) || {};
+	if (spec && (cint(spec.export_layout) || cint(fields.export_layout))) return true;
+	const bt = String(
+		(spec && (spec.base_template || spec.label_name || spec.name)) ||
+			(doc && doc.custom_label) ||
+			""
+	)
+		.trim()
+		.toLowerCase();
+	if (/raha|pp fabric|polypropylene|fabric\s*\/\s*netting/.test(bt)) return true;
+	// Fallback: SPR Label Template name alone (even if print-spec fetch failed).
+	return /raha|pp fabric|polypropylene|fabric\s*\/\s*netting/.test(
+		String((doc && doc.custom_label) || "")
+			.trim()
+			.toLowerCase()
+	);
+}
+
+/** Open Raha / PP export label window directly (does not use generate_sticker_flow). */
+async function openGsmExportLabel(doc, itemRow, spec) {
+	const fields = (spec && spec.fields) || {};
+	const show = (key, fallback = 1) => {
+		if (fields[key] === undefined || fields[key] === null || fields[key] === "") return fallback;
+		return cint(fields[key]) ? 1 : 0;
+	};
+	const party = String(
+		itemRow.party_code || itemRow.order_code || doc.custom_order_code || doc.order_code || ""
+	).trim();
+	const itemCode = String(itemRow.item_code || "").trim();
+	const soName = String(
+		itemRow.sales_order || itemRow.custom_sales_order || doc.sales_order || doc.custom_sales_order || ""
+	).trim();
+	let po = party;
+	const hsDefault = String(fields.default_hs_code || "56039200").trim() || "56039200";
+	let hs = hsDefault;
+	try {
+		const r = await frappe.call({
+			method:
+				"production_entry.production_planning.unified_production_entry_api.get_pp_fabric_label_extras",
+			args: { item_code: itemCode, party_code: party, sales_order: soName },
+		});
+		const msg = (r && r.message) || {};
+		if (msg.po_number) po = String(msg.po_number).trim();
+		// Prefer Label Template default HS when set (export docs often use a fixed HS).
+		if (fields.default_hs_code) {
+			hs = hsDefault;
+		} else if (msg.hs_code) {
+			hs = String(msg.hs_code).trim() || hs;
+		}
+	} catch (e) {
+		/* keep defaults */
+	}
+
+	const inch = flt(itemRow.width_inch || itemRow.custom_width_inch || 0);
+	let widthMm = 0;
+	const code = itemCode;
+	if (code.length >= 4 && /^\d+$/.test(code.slice(-4))) widthMm = flt(code.slice(-4));
+	const widthUnit = String(fields.width_unit || "CM").trim().toUpperCase() || "CM";
+	const widthDisp =
+		widthUnit === "INCHES"
+			? `${inch || ""} INCHES`
+			: `${inch ? Math.round(inch * 2.54) : widthMm ? Math.round(widthMm / 10) : ""}CM`;
+
+	const d = {
+		title: String(fields.header_title || "POLYPROPYLENE FABRIC/ NETTING")
+			.trim()
+			.replace(/\s*\/\s*/g, "/ "),
+		po,
+		hs,
+		gsm: String(itemRow.gsm || "").trim(),
+		color: String(itemRow.color || "").trim().toUpperCase() || "WHITE",
+		mtr: String(itemRow.custom_produced_length_mtrs || itemRow.produced_length_mtrs || "0").trim(),
+		width_disp: widthDisp,
+		gw: (flt(itemRow.gross_weight) || flt(itemRow.net_weight) || 0).toFixed(2),
+		nw: (flt(itemRow.net_weight) || 0).toFixed(2),
+		batch: String(itemRow.batch_no || "").trim(),
+		roll: String(itemRow.roll_no || "").trim(),
+		barcode: String(itemRow.batch_no || itemCode || party).trim(),
+		made_in: String(fields.made_in_text || "MADE IN INDIA").trim() || "MADE IN INDIA",
+	};
+	const w = flt(fields.width_in || spec.width_in) || 4;
+	const h = flt(fields.height_in || spec.height_in) || 4;
+	const lines = [];
+	if (d.title) lines.push(`<div class="pp-title">${_escHtml(d.title)}</div>`);
+	if (show("show_po_number", 1) || show("show_order_code", 1)) {
+		lines.push(
+			`<div class="pp-line"><span class="pp-k">P.O NUMBER</span><span class="pp-c">:</span><span class="pp-v">${_escHtml(d.po)}</span></div>`
+		);
+	}
+	if (show("show_hs_code", 1)) {
+		lines.push(
+			`<div class="pp-line"><span class="pp-k">HS CODE</span><span class="pp-c">:</span><span class="pp-v">${_escHtml(d.hs)}</span></div>`
+		);
+	}
+	if (show("show_gsm", 1)) {
+		lines.push(
+			`<div class="pp-line"><span class="pp-k">GSM</span><span class="pp-c">:</span><span class="pp-v">${_escHtml(d.gsm)}</span></div>`
+		);
+	}
+	if (show("show_color", 1)) {
+		lines.push(
+			`<div class="pp-line"><span class="pp-k">COLOR</span><span class="pp-c">:</span><span class="pp-v">${_escHtml(d.color)}</span></div>`
+		);
+	}
+	if (show("show_length", 1)) {
+		lines.push(
+			`<div class="pp-line"><span class="pp-k">MTR</span><span class="pp-c">:</span><span class="pp-v">${_escHtml(d.mtr)}</span></div>`
+		);
+	}
+	if (show("show_width", 1)) {
+		lines.push(
+			`<div class="pp-line"><span class="pp-k">WIDTH</span><span class="pp-c">:</span><span class="pp-v">${_escHtml(d.width_disp)}</span></div>`
+		);
+	}
+	if (show("show_gw", 1)) {
+		lines.push(
+			`<div class="pp-line"><span class="pp-k">G. WT</span><span class="pp-c">:</span><span class="pp-v">${_escHtml(d.gw)} KG</span></div>`
+		);
+	}
+	if (show("show_nw", 1)) {
+		lines.push(
+			`<div class="pp-line"><span class="pp-k">N. WT</span><span class="pp-c">:</span><span class="pp-v">${_escHtml(d.nw)} KG</span></div>`
+		);
+	}
+	if (show("show_batch", 1)) {
+		lines.push(
+			`<div class="pp-line"><span class="pp-k">BATCH NO</span><span class="pp-c">:</span><span class="pp-v">${_escHtml(d.batch)}</span></div>`
+		);
+	}
+	if (show("show_roll_no", 0)) {
+		lines.push(
+			`<div class="pp-line"><span class="pp-k">ROLL NO</span><span class="pp-c">:</span><span class="pp-v">${_escHtml(d.roll)}</span></div>`
+		);
+	}
+	const barcodeHtml = show("show_barcode", 1)
+		? `<div class="pp-barcode"><svg id="pp_barcode"></svg></div>`
+		: "";
+	const madeHtml = show("show_made_in", 1)
+		? `<div class="pp-made">${_escHtml(d.made_in)}</div>`
+		: "";
+	const bc = String(d.barcode).replace(/\\/g, "").replace(/'/g, "");
+	const html = `<html><head><title>Export Label</title><style>
+@media print { .btn-panel { display:none !important; } @page { size: ${w}in ${h}in; margin: 0; } body { margin: 0; } }
+body { margin:0; background:#eee; font-family: 'Times New Roman', Times, serif; }
+.btn-panel { padding:10px; text-align:center; background:#eee; }
+.btn-panel button { padding:10px 20px; margin:0 5px; font-weight:bold; cursor:pointer; }
+.pp-label { width:${w}in; height:${h}in; margin:12px auto; background:#fff; box-sizing:border-box; border:2px solid #000; padding:10px 10px 8px; display:flex; flex-direction:column; overflow:hidden; }
+.pp-title { font-family:'Times New Roman',Times,serif; font-size:16px; font-weight:900; text-align:center; text-transform:uppercase; white-space:nowrap; letter-spacing:-0.2px; line-height:1.15; margin:0 0 8px 0; width:100%; }
+.pp-body { flex:1 1 auto; display:flex; flex-direction:column; gap:3px; min-width:0; }
+.pp-line { font-size:15px; font-weight:700; display:flex; align-items:baseline; gap:4px; line-height:1.25; }
+.pp-k { min-width:7.2em; text-transform:uppercase; }
+.pp-c { width:0.6em; }
+.pp-v { flex:1 1 auto; }
+.pp-barcode { text-align:center; margin-top:6px; }
+.pp-made { text-align:center; font-size:16px; font-weight:900; margin-top:6px; letter-spacing:0.5px; }
+</style></head><body>
+<div class="btn-panel"><button onclick="window.print()">PRINT</button><button onclick="window.close()" style="margin-left:8px;">CLOSE</button></div>
+<div class="pp-label"><div class="pp-body">${lines.join("")}${barcodeHtml}${madeHtml}</div></div>
+<script src="https://cdn.jsdelivr.net/npm/jsbarcode@3.11.0/dist/JsBarcode.all.min.js"><\/script>
+<script>if('${bc}'){JsBarcode('#pp_barcode','${bc}',{format:'CODE128',displayValue:true,fontSize:13,textMargin:4,height:42,width:1.6,margin:2});}<\/script>
+</body></html>`;
+	const pw = window.open("", "_blank", "width=900,height=650");
+	if (pw) {
+		pw.document.write(html);
+		pw.document.close();
+	} else {
+		frappe.msgprint(__("Pop-up blocked — allow pop-ups to print the label."));
+	}
+}
+
+/** Print production label — export/Raha layout is handled here (GSM bundle path). */
 export async function gsmPrintRollLabel(sprName, sprItemRowName, gridRow = null, extra = {}) {
 	if (!sprName) {
 		frappe.msgprint(__("Create SPRs first."));
@@ -321,9 +523,82 @@ export async function gsmPrintRollLabel(sprName, sprItemRowName, gridRow = null,
 		}
 	}
 	try {
+		const doc =
+			production_entry.spr_label && typeof production_entry.spr_label.load_spr_doc === "function"
+				? await production_entry.spr_label.load_spr_doc(sprName, { forceRefresh: true })
+				: await loadSprDocForGsm(sprName);
+		if (!doc) {
+			frappe.msgprint(__("Could not load SPR for label print."));
+			return;
+		}
+		const itemRow = (doc.items || []).find((r) => r && r.name === sprItemRowName);
+		if (!itemRow) {
+			frappe.msgprint(__("Roll row not found on SPR."));
+			return;
+		}
+		let spec = doc._label_template || null;
+		if (!spec || !spec.from_template) {
+			try {
+				const isMix = Number(doc.is_mix_roll) === 1 || doc.is_mix_roll === true;
+				const labelName = isMix ? "Default" : doc.custom_label || "Default";
+				const r = await frappe.call({
+					method:
+						"production_entry.production_planning.unified_production_entry_api.get_label_template_print_spec",
+					args: { name: labelName },
+				});
+				spec = (r && r.message) || null;
+			} catch (e) {
+				spec = null;
+			}
+		}
+		if (_isExportLabelSpec(spec, doc)) {
+			await openGsmExportLabel(doc, itemRow, spec || { export_layout: 1, fields: {} });
+			return;
+		}
 		if (production_entry.spr_label && typeof production_entry.spr_label.print_roll === "function") {
+			const fabricGsm = cint(
+				(gridRow && (gridRow.fabric_gsm || gridRow.custom_fabric_gsm)) ||
+					(extra && (extra.fabric_gsm || extra.custom_fabric_gsm)) ||
+					0
+			);
+			const lamGsm = cint(
+				(gridRow && (gridRow.lam_gsm || gridRow.custom_lam_gsm || gridRow.lamination_gsm)) ||
+					(extra && (extra.lam_gsm || extra.custom_lam_gsm || extra.lamination_gsm)) ||
+					0
+			);
+			const boppGsm = cint(
+				(gridRow && (gridRow.bopp_gsm || gridRow.custom_bopp_gsm)) ||
+					(extra && (extra.bopp_gsm || extra.custom_bopp_gsm)) ||
+					0
+			);
 			await production_entry.spr_label.print_roll(sprName, sprItemRowName, {
 				operator: (extra && extra.operator) || "",
+				design_code:
+					(gridRow && (gridRow.design_code || gridRow.custom_design_code)) ||
+					(extra && extra.design_code) ||
+					"",
+				design_name:
+					(gridRow && (gridRow.design_name || gridRow.custom_design_name)) ||
+					(extra && extra.design_name) ||
+					"",
+				fabric_gsm: fabricGsm,
+				lam_gsm: lamGsm,
+				bopp_gsm: boppGsm,
+				custom_pcs_per_bundle: cint(
+					(gridRow && gridRow.custom_pcs_per_bundle) ||
+						(extra && extra.custom_pcs_per_bundle) ||
+						0
+				),
+				custom_bundle_per_bora: cint(
+					(gridRow && gridRow.custom_bundle_per_bora) ||
+						(extra && extra.custom_bundle_per_bora) ||
+						0
+				),
+				custom_sheet_size: String(
+					(gridRow && (gridRow.custom_sheet_size || gridRow.sheet_size)) ||
+						(extra && (extra.custom_sheet_size || extra.sheet_size)) ||
+						""
+				).trim(),
 			});
 			return;
 		}
@@ -334,8 +609,27 @@ export async function gsmPrintRollLabel(sprName, sprItemRowName, gridRow = null,
 	}
 }
 
+/** Force desk sticker override (webpack bundle keeps an older inlined copy). */
+function loadPeBundleStickerOverride() {
+	return new Promise(function (resolve) {
+		var ver = "20261128bundle2";
+		var s = document.createElement("script");
+		s.src = "/assets/production_entry/js/custom_print_sticker.js?v=" + ver + "&t=" + Date.now();
+		s.onload = function () {
+			if (typeof window.__pe_app_generate_bundle_sticker_flow === "function") {
+				frappe.generate_bundle_sticker_flow = window.__pe_app_generate_bundle_sticker_flow;
+			}
+			resolve();
+		};
+		s.onerror = function () {
+			resolve();
+		};
+		document.head.appendChild(s);
+	});
+}
+
 /** Print bundle sticker label (Bundle Stickers row — not single-roll label). */
-export async function gsmPrintBundleLabel(sprName, gridRow = null) {
+export async function gsmPrintBundleLabel(sprName, gridRow = null, extra = {}) {
 	if (!sprName) {
 		frappe.msgprint(__("Create SPRs first."));
 		return;
@@ -344,6 +638,7 @@ export async function gsmPrintBundleLabel(sprName, gridRow = null) {
 		frappe.msgprint(__("Bundle batch is missing."));
 		return;
 	}
+	await loadPeBundleStickerOverride();
 	if (typeof frappe.generate_bundle_sticker_flow !== "function") {
 		await import("./custom_print_sticker.js");
 	}
@@ -352,21 +647,45 @@ export async function gsmPrintBundleLabel(sprName, gridRow = null) {
 		frappe.msgprint(__("Could not load SPR for bundle label print."));
 		return;
 	}
+	const hintLabel = String(
+		(extra && extra.label_type) ||
+			(gridRow && gridRow.label_type) ||
+			""
+	).trim();
+	if (hintLabel && (!doc.custom_label || String(doc.custom_label).toLowerCase() === "default")) {
+		doc.custom_label = hintLabel;
+	}
 	const bundleBatch = String(gridRow.batch_no || "").trim();
+	// Never frappe.db.get_list / frappe.client.get_list("Bundle Stickers") — istable
+	// child denies direct select for Operator/Supervisor/Co-ordinator.
 	let sticker = (doc.bundle_stickers || []).find((bs) => String(bs.batch_no || "").trim() === bundleBatch);
 	if (!sticker && bundleBatch) {
 		try {
-			const res = await frappe.db.get_list("Bundle Stickers", {
-				filters: { parent: sprName, batch_no: bundleBatch },
-				fields: ["name", "batch_no", "combination", "roll_numbers", "rolls_per_bundle", "produced_length_mtrs", "sticker_width", "sticker_bundle_gross_weight_kg", "sticker_bundle_weight"],
-				limit: 1,
+			const res = await frappe.call({
+				method:
+					"production_entry.production_planning.doctype.shaft_production_run.shaft_production_run.gsm_get_bundle_sticker_for_label",
+				args: { shaft_production_run: sprName, bundle_batch_no: bundleBatch },
 			});
-			sticker = res?.[0] || null;
+			sticker = (res && res.message) || null;
 		} catch (e) {
 			sticker = null;
 		}
 	}
-	const frm = { doc };
+	// Last resort: synthesize sticker fields from the GSM grid row (no child DT access).
+	if (!sticker) {
+		sticker = {
+			batch_no: bundleBatch,
+			combination: gridRow.combination || gridRow.width_label || "",
+			rolls_per_bundle: gridRow.pack_count || 0,
+			roll_numbers: gridRow.roll_numbers || "",
+			produced_length_mtrs: gridRow.produced_length_mtrs || gridRow.meter_roll || 0,
+			sticker_bundle_weight: gridRow.net_weight || 0,
+			sticker_bundle_gross_weight_kg: gridRow.gross_weight || 0,
+			job_id: gridRow.job_id || "",
+			gsm: gridRow.gsm || "",
+		};
+	}
+	const frm = { doc, _bundle_label_type: hintLabel || doc.custom_label || "" };
 	if (typeof frappe.generate_bundle_sticker_flow === "function") {
 		frappe.generate_bundle_sticker_flow(sticker, frm, gridRow);
 		return;

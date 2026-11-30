@@ -38,24 +38,6 @@ TRANSFER_WAREHOUSE_BY_COMPANY = {
 	},
 }
 
-# Draft STE naming_series by (from_company, to_company) on Transfer Approval approve.
-TRANSFER_STE_SERIES_BY_COMPANY_PAIR = {
-	("Jayashree Spun Bond - 1ZT", "J Vasanth Exports"): "JSBW/2627/JV/.###",
-	(
-		"Thusma SMS Nonwovens Private Limited - 1Z0",
-		"Varshine Retails Private Limited",
-	): "TSNW/2526/VR/.###",
-	(
-		"Jayashree Spun Bond - 1ZT",
-		"Thusma SMS Nonwovens Private Limited - 1Z0",
-	): "JSBW/2627/TNSPL/.###",
-	(
-		"Thusma SMS Nonwovens Private Limited - 1Z0",
-		"Varshine Tex (Puducherry)",
-	): "TSNW/2526/VT/.###",
-	("Jayashree Spun Bond - 1ZT", "Varshine Tex (Puducherry)"): "JSBW/2627/VTP/.###",
-}
-
 BOARD_KIND_TO_SCOPE = {
 	"production": "only_100",
 	"lamination": "lamination_only",
@@ -68,7 +50,16 @@ BOARD_KIND_TO_SCOPE = {
 	"w_cut_d_cut": "w_cut_d_cut_only",
 }
 
-TRANSFER_APPROVER_ROLES = frozenset({"System Manager", "Manufacturing Manager", "Administrator"})
+TRANSFER_APPROVER_ROLES = frozenset(
+	{
+		"System Manager",
+		"Manufacturing Manager",
+		"Administrator",
+		"Co-ordinator",
+		"Coordinator",
+		"Despatch/Transfer Approver",
+	}
+)
 
 _EXTERNAL_TRANSFER_FIELD_CANDIDATES = (
 	"external_transfer",
@@ -419,7 +410,14 @@ def _transfer_lane_stock_entries(
 			ste_oc = _cstr(ste_row.get(oc_fn))
 			if ste_oc and ste_oc not in order_codes:
 				order_codes = [ste_oc] + [c for c in order_codes if c != ste_oc]
-		transfer_date = _cstr(ste_row.get("posting_date") or row.get("modified") or row.get("creation"))
+		lane = ""
+		if frappe.db.has_column("Transfer Approval", "custom_transfer_lane_date"):
+			lane = _cstr(
+				frappe.db.get_value("Transfer Approval", row.name, "custom_transfer_lane_date") or ""
+			)[:10]
+		transfer_date = lane or _cstr(
+			ste_row.get("posting_date") or row.get("modified") or row.get("creation")
+		)
 		if not _transfer_date_in_scope(transfer_date, view_scope, date, week, month):
 			continue
 		oc_filter = _cstr(order_code).lower()
@@ -428,14 +426,44 @@ def _transfer_lane_stock_entries(
 			if oc_filter not in hay:
 				continue
 		qty_display = round(flt(qty_total), 2) if qty_total else 0
+		scan_stats = _transfer_ste_scan_stats(ste) if ds == 0 else {
+			"scanned_total": 0,
+			"scan_line_total": line_count,
+			"scan_complete": ds == 1,
+		}
+		load_session = {"status": "idle", "elapsed_seconds": 0}
+		if ds == 0:
+			try:
+				from production_entry.production_planning.loading_session import (
+					ensure_loading_fields,
+					get_loading_session,
+				)
+
+				ensure_loading_fields()
+				load_session = get_loading_session("Stock Entry", ste) or load_session
+			except Exception:
+				pass
+		card_status = "Draft STE"
+		if ds == 1:
+			card_status = submitted_status or "Transferred"
+		elif scan_stats.get("scan_complete"):
+			card_status = "Scan complete"
+		elif cint(scan_stats.get("scanned_total") or 0) > 0:
+			card_status = "Scanning"
+		elif _cstr(load_session.get("status")).lower() == "running":
+			card_status = "Loading"
+		elif _cstr(load_session.get("status")).lower() == "paused":
+			card_status = "Paused"
 		out.append(
 			{
 				"name": ste,
+				"stock_entry": ste,
 				"approval": row.get("name"),
 				"modified": row.get("modified"),
 				"transfer_date": transfer_date,
 				"docstatus": ds,
 				"status": "Draft" if ds == 0 else submitted_status,
+				"card_status": card_status,
 				"order_codes": order_codes,
 				"order_codes_label": ", ".join(order_codes) if order_codes else "",
 				"qty_total": qty_display,
@@ -443,6 +471,10 @@ def _transfer_lane_stock_entries(
 				"label": ste,
 				"queue_idx": _queue_idx_for_stock_entry(ste, fc, tc),
 				"can_reorder": ds == 0,
+				"scanned_total": cint(scan_stats.get("scanned_total") or 0),
+				"scan_line_total": cint(scan_stats.get("scan_line_total") or 0),
+				"scan_complete": bool(scan_stats.get("scan_complete")),
+				"load_session": load_session,
 			}
 		)
 	out.sort(
@@ -453,6 +485,69 @@ def _transfer_lane_stock_entries(
 		)
 	)
 	return out
+
+
+def _ensure_transfer_lane_date_field():
+	"""Create Transfer Approval.custom_transfer_lane_date when missing (logistics day lane)."""
+	if frappe.db.has_column("Transfer Approval", "custom_transfer_lane_date"):
+		return True
+	if not frappe.db.exists("DocType", "Transfer Approval"):
+		return False
+	if frappe.db.exists("Custom Field", {"dt": "Transfer Approval", "fieldname": "custom_transfer_lane_date"}):
+		frappe.clear_cache(doctype="Transfer Approval")
+		return frappe.db.has_column("Transfer Approval", "custom_transfer_lane_date")
+	try:
+		cf = frappe.get_doc(
+			{
+				"doctype": "Custom Field",
+				"dt": "Transfer Approval",
+				"fieldname": "custom_transfer_lane_date",
+				"label": "Transfer Lane Date",
+				"fieldtype": "Date",
+				"insert_after": "status",
+				"description": "Logistics Kanban day lane (independent of STE posting date).",
+			}
+		)
+		cf.insert(ignore_permissions=True)
+		frappe.clear_cache(doctype="Transfer Approval")
+		frappe.db.commit()
+	except Exception:
+		frappe.log_error(frappe.get_traceback(), "ensure transfer lane date field")
+	return frappe.db.has_column("Transfer Approval", "custom_transfer_lane_date")
+
+
+@frappe.whitelist()
+def move_transfer_ste_to_date(stock_entry=None, approval=None, lane_date=None):
+	"""Move a Transfer kanban card to another day lane (approval yesterday → despatch today)."""
+	ste = _cstr(stock_entry).strip()
+	ta_name = _cstr(approval).strip()
+	if not lane_date:
+		frappe.throw(_("Transfer date is required."))
+	ymd = getdate(lane_date)
+	if not ta_name and ste:
+		ta_name = _cstr(
+			frappe.db.get_value("Transfer Approval", {"stock_entry": ste}, "name") or ""
+		)
+	if not ta_name or not frappe.db.exists("Transfer Approval", ta_name):
+		frappe.throw(_("Transfer Approval not found."))
+	_ensure_transfer_lane_date_field()
+	if frappe.db.has_column("Transfer Approval", "custom_transfer_lane_date"):
+		frappe.db.set_value(
+			"Transfer Approval",
+			ta_name,
+			"custom_transfer_lane_date",
+			ymd,
+			update_modified=False,
+		)
+	# Keep draft STE posting_date aligned so stock posts on the chosen day.
+	if not ste:
+		ste = _cstr(frappe.db.get_value("Transfer Approval", ta_name, "stock_entry") or "")
+	if ste and frappe.db.exists("Stock Entry", ste):
+		ds = cint(frappe.db.get_value("Stock Entry", ste, "docstatus") or 0)
+		if ds == 0:
+			frappe.db.set_value("Stock Entry", ste, "posting_date", ymd, update_modified=False)
+	frappe.db.commit()
+	return {"ok": True, "approval": ta_name, "stock_entry": ste, "lane_date": str(ymd)}
 
 
 @frappe.whitelist()
@@ -731,8 +826,19 @@ def _transfer_row_unit_is_unassigned(unit) -> bool:
 
 
 def _row_matches_filters(row, party_code=None, customer=None, unit=None):
-	if unit and _cstr(row.get("unit")) != _cstr(unit):
-		return False
+	# Unit 4 / UNIT 4 / unit-4 must match — strict string compare hid Despatch rows
+	# when Production Table filter was unit-wise but All Units still worked.
+	if unit:
+		from production_entry.production_planning.planning_doctypes import (
+			normalize_planning_unit_for_select,
+		)
+
+		want = normalize_planning_unit_for_select(unit)
+		have = normalize_planning_unit_for_select(row.get("unit"))
+		if want and have and want != have:
+			return False
+		if want and not have:
+			return False
 	pc = _cstr(party_code).lower()
 	if pc:
 		code = _cstr(row.get("partyCode") or row.get("party_code")).lower()
@@ -761,6 +867,7 @@ def get_logistics_companies():
 @frappe.whitelist()
 def get_transfer_destination_cards(
 	from_company=None,
+	to_company=None,
 	view_scope=None,
 	date=None,
 	week=None,
@@ -768,6 +875,7 @@ def get_transfer_destination_cards(
 	order_code=None,
 ):
 	fc = _cstr(from_company)
+	tc_filter = _cstr(to_company)
 	companies = get_logistics_companies()
 	lane_kw = {
 		"view_scope": view_scope,
@@ -781,6 +889,8 @@ def get_transfer_destination_cards(
 		if fc and c["name"] == fc:
 			continue
 		tc = c["name"]
+		if tc_filter and tc != tc_filter:
+			continue
 		history = _transfer_lane_stock_entries(fc, tc, **lane_kw) if fc else []
 		out.append(
 			{
@@ -848,16 +958,35 @@ def get_transfer_eligible_rows(
 			wo_terminal=wo_terminal,
 			spr_docstatus=spr_ds,
 		)
+		item_code = _cstr(r.get("itemCode") or r.get("item_code"))
+		# Specs from planning/chart row (same as Production Table); fall back via item code.
+		spec = _roll_spec_dict(
+			{
+				"quality": r.get("quality"),
+				"color": r.get("color") or r.get("colour"),
+				"colour": r.get("colour") or r.get("color"),
+				"gsm": r.get("gsm"),
+				"width_inch": r.get("width_inch") or r.get("width"),
+				"width": r.get("width") or r.get("width_inch"),
+				"item_code": item_code,
+				"item_name": r.get("description") or r.get("item_name"),
+			},
+			item_code,
+		)
 		out.append(
 			{
 				"planning_table_row": pt_name,
 				"planning_sheet": r.get("planningSheet"),
 				"party_code": r.get("partyCode"),
 				"customer_name": r.get("customer_name") or r.get("customer"),
-				"item_code": r.get("itemCode"),
+				"item_code": item_code,
 				"item_name": r.get("description"),
 				"unit": r.get("unit"),
 				"qty": flt(r.get("qty")),
+				"quality": spec.get("quality") or "",
+				"color": spec.get("color") or "",
+				"gsm": cint(spec.get("gsm") or 0) or "",
+				"width_inch": flt(spec.get("width_inch") or 0) or "",
 				"spr_name": r.get("spr_name"),
 				"spr_docstatus": spr_ds,
 				"wo_terminal": wo_terminal,
@@ -867,7 +996,45 @@ def get_transfer_eligible_rows(
 				**extra,
 			}
 		)
-	return out
+	return _dedupe_transfer_eligible_rows(out)
+
+
+def _transfer_eligible_dedupe_key(row: dict) -> str:
+	"""Collapse duplicate PT lines that share the same SPR + size/spec."""
+	spr = _cstr(row.get("spr_name")).strip().upper()
+	if not spr:
+		return f"ptr::{_cstr(row.get('planning_table_row'))}"
+	return "|".join(
+		[
+			_cstr(row.get("party_code")).strip().upper(),
+			spr,
+			_cstr(row.get("item_code")).strip().upper(),
+			_cstr(row.get("quality")).strip().upper(),
+			_cstr(row.get("color")).strip().upper(),
+			str(cint(row.get("gsm") or 0)),
+			f"{flt(row.get('width_inch') or 0):.2f}",
+		]
+	)
+
+
+def _dedupe_transfer_eligible_rows(rows: list) -> list:
+	if not rows:
+		return rows
+	by_key = {}
+	order = []
+	for row in rows:
+		key = _transfer_eligible_dedupe_key(row)
+		if key not in by_key:
+			by_key[key] = row
+			order.append(key)
+			continue
+		kept = by_key[key]
+		# Prefer actionable / higher qty.
+		kept_ok = 1 if kept.get("can_transfer") else 0
+		row_ok = 1 if row.get("can_transfer") else 0
+		if row_ok > kept_ok or (row_ok == kept_ok and flt(row.get("qty") or 0) > flt(kept.get("qty") or 0)):
+			by_key[key] = row
+	return [by_key[k] for k in order]
 
 
 def _resolve_submitted_spr_ids(spr_name):
@@ -1270,6 +1437,8 @@ def _spr_item_query_fields(*optional_fields) -> list[str]:
 		"width_inch",
 		"meter_per_roll",
 		"meter_roll",
+		"produced_length_mtrs",
+		"custom_produced_length_mtrs",
 		"party_code",
 	):
 		if fieldname in cols or meta.has_field(fieldname):
@@ -1280,6 +1449,31 @@ def _spr_item_query_fields(*optional_fields) -> list[str]:
 	return sorted(fields)
 
 
+def _roll_actual_meters(row=None, batch_no: str = "") -> float:
+	"""Actual produced meters for a roll — never prefer planned meter_roll alone.
+
+	Short rolls keep planned meter_roll (e.g. 3020) while produced_length_mtrs /
+	Batch.custom_meter hold the real length (e.g. 1650). View Rolls must show actual.
+	"""
+	row = row or {}
+	for key in (
+		"produced_length_mtrs",
+		"custom_produced_length_mtrs",
+		"produced_length_mtr",
+		"custom_meter",
+	):
+		val = flt(row.get(key) or 0)
+		if val > 0.001:
+			return val
+	bn = _cstr(batch_no or row.get("batch_no") or "")
+	if bn and frappe.db.has_column("Batch", "custom_meter"):
+		val = flt(frappe.db.get_value("Batch", bn, "custom_meter") or 0)
+		if val > 0.001:
+			return val
+	# Last resort: planned / stamped meter fields
+	return flt(row.get("meter_per_roll") or row.get("meter_roll") or 0)
+
+
 def _roll_spec_dict(row=None, item_code: str = "") -> dict:
 	"""Quality / colour / GSM / width for logistics batch UIs."""
 	row = row or {}
@@ -1287,7 +1481,7 @@ def _roll_spec_dict(row=None, item_code: str = "") -> dict:
 	color = _cstr(row.get("color") or row.get("colour") or "")
 	gsm = cint(row.get("gsm") or 0)
 	width = flt(row.get("width_inch") or row.get("width") or 0)
-	meters = flt(row.get("meter_per_roll") or row.get("meter_roll") or 0)
+	meters = _roll_actual_meters(row)
 	ic = _cstr(row.get("item_code") or item_code)
 	if ic and (not quality or not color or gsm <= 0 or width <= 0):
 		try:
@@ -2294,15 +2488,6 @@ def reject_transfer_approval(name=None):
 	return {"ok": True, "name": name}
 
 
-def _transfer_ste_naming_series(from_company, to_company):
-	"""Stock Entry naming_series for logistics transfer pair; empty if unmapped."""
-	fc = _cstr(from_company).strip()
-	tc = _cstr(to_company).strip()
-	if not fc or not tc:
-		return ""
-	return _cstr(TRANSFER_STE_SERIES_BY_COMPANY_PAIR.get((fc, tc)) or "").strip()
-
-
 def _fg_warehouse_holding_batch(batch_no, fallback):
 	from production_entry.production_planning.planning_doctypes import finished_goods_warehouse_for_batch
 
@@ -2324,9 +2509,6 @@ def _create_draft_transfer_stock_entry(ta):
 	se = frappe.new_doc("Stock Entry")
 	se.stock_entry_type = "Material Transfer"
 	se.company = fc
-	series = _transfer_ste_naming_series(fc, ta.to_company)
-	if series and frappe.db.has_column("Stock Entry", "naming_series"):
-		se.naming_series = series
 	se.set_posting_time = 1
 	se.posting_date = getdate()
 	se.posting_time = now_datetime().strftime("%H:%M:%S")
@@ -2371,10 +2553,6 @@ def _create_draft_transfer_stock_entry(ta):
 		se.append("items", row)
 
 	se.insert(ignore_permissions=True)
-	if series and frappe.db.has_column("Stock Entry", "naming_series"):
-		cur = _cstr(frappe.db.get_value("Stock Entry", se.name, "naming_series") or "")
-		if cur != series:
-			frappe.db.set_value("Stock Entry", se.name, "naming_series", series, update_modified=False)
 	_ensure_stock_entry_order_codes(se.name, order_codes)
 	_ensure_stock_entry_party_and_nature(se.name, ta.to_company, nature)
 	if not _ensure_stock_entry_external_transfer(se.name, 1):
@@ -2455,8 +2633,14 @@ def _batch_fuzzy_equal(a, b):
 		return True
 	ma = re.search(r"/(\d+)$", ka)
 	mb = re.search(r"/(\d+)$", kb)
-	if ma and mb and ma.group(1) == mb.group(1):
-		return True
+	# Roll suffix is identity — JS-…/301 must never equal JS-…/28 via edit distance.
+	if ma and mb:
+		return ma.group(1) == mb.group(1) and (
+			ka[: ma.start()] == kb[: mb.start()]
+			or ka.endswith(kb)
+			or kb.endswith(ka)
+			or _levenshtein(ka[: ma.start()], kb[: mb.start()]) <= 2
+		)
 	if ka and kb and min(len(ka), len(kb)) >= 8:
 		return _levenshtein(ka, kb) <= 2
 	return False
@@ -2535,65 +2719,119 @@ def _find_transfer_ste_row_for_barcode(se, barcode):
 					if row.item_code != line.item_code:
 						continue
 					row_batches = _ste_row_batch_values(row, has_roll_no)
-					if any(_batch_fuzzy_equal(rb, abn) for rb in row_batches) or not row_batches:
+					# Require the STE row to carry this batch — never invent a line by item alone.
+					if row_batches and any(_batch_fuzzy_equal(rb, abn) for rb in row_batches):
 						return row
-				item_rows = [r for r in rows if r.item_code == line.item_code]
-				if len(item_rows) == 1:
-					return item_rows[0]
 
 	for cand in candidates:
-		m = re.search(r"/(\d+)", _batch_match_key(cand))
+		# Only full suffix at end of batch (…/301), never substring / "same item" guesses.
+		m = re.search(r"/(\d+)$", _batch_match_key(cand))
 		if not m:
 			continue
 		suffix = "/" + m.group(1)
 		matched = [
 			r
 			for r in rows
-			if any(suffix in _batch_match_key(b) or _batch_match_key(b).endswith(suffix) for b in _ste_row_batch_values(r, has_roll_no))
+			if any(_batch_match_key(b).endswith(suffix) for b in _ste_row_batch_values(r, has_roll_no))
 		]
 		if len(matched) == 1:
 			return matched[0]
-		if len(m.group(1)) == 1:
-			suffix10 = "/" + m.group(1) + "0"
-			matched = [
-				r
-				for r in rows
-				if any(_batch_match_key(b).endswith(suffix10) for b in _ste_row_batch_values(r, has_roll_no))
-			]
-			if len(matched) == 1:
-				return matched[0]
 
-	for cand in candidates:
-		if frappe.db.exists("Batch", cand):
-			item = frappe.db.get_value("Batch", cand, "item")
-			for row in rows:
-				if row.item_code == item:
-					return row
-		if "/" in cand:
-			tail = (cand.split("/")[-1] or "").strip()
-			if tail.isdigit():
-				for row in rows:
-					for bn in _ste_row_batch_values(row, has_roll_no):
-						if bn.endswith(f"/{tail}") or bn.endswith(f"/{tail.lstrip('0') or '0'}"):
-							return row
-
-	for cand in candidates:
-		digits = re.sub(r"\D", "", cand)
-		if len(digits) < 8:
-			continue
-		item = frappe.db.get_value("Item", {"barcode": cand}, "name")
-		if not item and digits != cand:
-			item = frappe.db.get_value("Item", {"barcode": digits}, "name")
-		if not item:
-			continue
-		item_rows = [r for r in rows if r.item_code == item]
-		unscanned = [r for r in item_rows if _row_needs_scan(r)]
-		if len(unscanned) == 1:
-			return unscanned[0]
-		if len(item_rows) == 1:
-			return item_rows[0]
-
+	# Do NOT map an unknown Batch / Item barcode to another roll of the same item_code.
+	# That made JS-…/301 (not on STE) hit JS-…/28 (already scanned) → false "Remove rolls?".
 	return None
+
+
+def _transfer_ste_loading_gate(stock_entry_name: str) -> dict | None:
+	"""Block barcode scan unless loading session is running (Start / Continue)."""
+	try:
+		from production_entry.production_planning.loading_session import (
+			ensure_loading_fields,
+			get_loading_session,
+		)
+
+		ensure_loading_fields()
+		sess = get_loading_session("Stock Entry", stock_entry_name) or {}
+	except Exception:
+		return None
+	status = _cstr(sess.get("status") or "idle").lower()
+	if status == "running":
+		return None
+	if status == "paused":
+		return {
+			"ok": False,
+			"need_loading": True,
+			"load_status": "paused",
+			"error": _("Loading is paused. Select Continue Loading before scanning rolls."),
+		}
+	return {
+		"ok": False,
+		"need_loading": True,
+		"load_status": status or "idle",
+		"error": _("Select Start Loading before scanning rolls."),
+	}
+
+
+def _transfer_ste_row_is_scanned(row) -> bool:
+	"""True when the STE line was barcode-scanned (flag or scanned qty)."""
+	if not row:
+		return False
+	if frappe.db.has_column("Stock Entry Detail", "has_item_scanned") and cint(row.get("has_item_scanned") or 0):
+		return True
+	sq = max(flt(row.get("scanned_qty") or 0), flt(row.get("custom_scanned_qty") or 0))
+	qty = flt(row.get("qty") or 0)
+	# Any positive scanned qty marks the roll; heal tiny weight mismatches after rate edits.
+	if sq > 0:
+		return True
+	if qty > 0 and sq + 0.05 >= qty:
+		return True
+	return False
+
+
+def _transfer_ste_scan_stats(stock_entry_name: str) -> dict:
+	"""scanned_total / scan_line_total for kanban cards (STE Detail row count)."""
+	ste = _cstr(stock_entry_name)
+	if not ste or not frappe.db.exists("Stock Entry", ste):
+		return {"scanned_total": 0, "scan_line_total": 0, "scan_complete": False}
+	has_scanned = frappe.db.has_column("Stock Entry Detail", "scanned_qty")
+	has_custom = frappe.db.has_column("Stock Entry Detail", "custom_scanned_qty")
+	has_flag = frappe.db.has_column("Stock Entry Detail", "has_item_scanned")
+	fields = ["name", "qty"]
+	if has_scanned:
+		fields.append("scanned_qty")
+	if has_custom:
+		fields.append("custom_scanned_qty")
+	if has_flag:
+		fields.append("has_item_scanned")
+	rows = frappe.get_all(
+		"Stock Entry Detail",
+		filters={"parent": ste},
+		fields=fields,
+		limit_page_length=0,
+	)
+	total = len(rows or [])
+	scanned = 0
+	for r in rows or []:
+		if _transfer_ste_row_is_scanned(r):
+			scanned += 1
+			# Keep scanned qty aligned with approved qty when the roll was already scanned.
+			qty = flt(r.get("qty") or 0)
+			sq = max(flt(r.get("scanned_qty") or 0), flt(r.get("custom_scanned_qty") or 0))
+			if qty > 0 and sq > 0 and sq + 1e-6 < qty:
+				updates = {}
+				if has_scanned:
+					updates["scanned_qty"] = qty
+				if has_custom:
+					updates["custom_scanned_qty"] = qty
+				if has_flag:
+					updates["has_item_scanned"] = 1
+				if updates:
+					frappe.db.set_value("Stock Entry Detail", r.name, updates, update_modified=False)
+	return {
+		"scanned_total": scanned,
+		"scan_line_total": total,
+		"scan_complete": total > 0 and scanned >= total,
+	}
 
 
 @frappe.whitelist()
@@ -2613,8 +2851,13 @@ def record_transfer_barcode_scan(stock_entry, barcode, confirm_unscan=0):
 	if not stock_entry_requires_logistics_scan(se):
 		return {"ok": False, "error": _("Barcode scan applies only to logistics transfer Stock Entries.")}
 
+	gate = _transfer_ste_loading_gate(se.name)
+	if gate:
+		return gate
+
 	has_scanned = frappe.db.has_column("Stock Entry Detail", "scanned_qty")
 	has_custom_scanned = frappe.db.has_column("Stock Entry Detail", "custom_scanned_qty")
+	has_flag = frappe.db.has_column("Stock Entry Detail", "has_item_scanned")
 
 	match = _find_transfer_ste_row_for_barcode(se, barcode)
 
@@ -2626,14 +2869,15 @@ def record_transfer_barcode_scan(stock_entry, barcode, confirm_unscan=0):
 		flt(match.get("scanned_qty") or 0),
 		flt(match.get("custom_scanned_qty") or 0),
 	)
+	already = current_scanned > 0 or (has_flag and cint(match.get("has_item_scanned") or 0))
 	batch_label = (match.batch_no or "").strip() or barcode
-	if current_scanned > 0 and not cint(confirm_unscan):
+	if already and not cint(confirm_unscan):
 		return {
 			"ok": True,
 			"ask_unscan": True,
 			"row_name": match.name,
 			"idx": match.idx,
-			"scanned_qty": current_scanned,
+			"scanned_qty": current_scanned if current_scanned > 0 else approved_qty,
 			"qty": approved_qty,
 			"batch_no": batch_label,
 			"item_code": match.item_code,
@@ -2646,6 +2890,8 @@ def record_transfer_barcode_scan(stock_entry, barcode, confirm_unscan=0):
 		updates["scanned_qty"] = new_scanned
 	if has_custom_scanned:
 		updates["custom_scanned_qty"] = new_scanned
+	if has_flag:
+		updates["has_item_scanned"] = 0 if cint(confirm_unscan) else 1
 	if updates:
 		frappe.db.set_value("Stock Entry Detail", match.name, updates, update_modified=False)
 	if flt(match.qty) != approved_qty:
@@ -2662,6 +2908,7 @@ def record_transfer_barcode_scan(stock_entry, barcode, confirm_unscan=0):
 			item_code=_cstr(match.item_code),
 		)
 
+	stats = _transfer_ste_scan_stats(se.name)
 	return {
 		"ok": True,
 		"row_name": match.name,
@@ -2670,14 +2917,21 @@ def record_transfer_barcode_scan(stock_entry, barcode, confirm_unscan=0):
 		"qty": approved_qty,
 		"batch_no": (match.batch_no or "").strip() or barcode,
 		"item_code": match.item_code,
+		"scanned_total": cint(stats.get("scanned_total") or 0),
+		"scan_line_total": cint(stats.get("scan_line_total") or 0),
+		"scan_complete": bool(stats.get("scan_complete")),
 	}
 
 
 @frappe.whitelist()
-def get_transfer_approval_roll_list(approval_name=None, stock_entry=None):
-	"""Batches on Transfer Approval for Approved Rolls dialog + print."""
+def get_transfer_approval_roll_list(approval_name=None, stock_entry=None, scan_filter=None):
+	"""Batches on Transfer Approval for Approved Rolls dialog + print.
+
+	``scan_filter``: ``scanned`` | ``unscanned`` | blank/all — for kanban Scanned / Unscanned menus.
+	"""
 	name = _cstr(approval_name).strip()
 	ste = _cstr(stock_entry).strip()
+	scan_filter = _cstr(scan_filter).strip().lower()
 	if not name and ste:
 		name = _cstr(frappe.db.get_value("Transfer Approval", {"stock_entry": ste}, "name") or "")
 	if not name or not frappe.db.exists("Transfer Approval", name):
@@ -2700,37 +2954,42 @@ def get_transfer_approval_roll_list(approval_name=None, stock_entry=None):
 		if not bn:
 			continue
 		spec = _roll_spec_dict(ln, ln.get("item_code"))
+		spr_row = frappe.db.get_value(
+			"Shaft Production Run Item",
+			{"batch_no": bn},
+			_spr_item_query_fields(),
+			as_dict=True,
+		)
 		# Always fill missing width (and other specs) from SPR — quality/GSM alone can be present.
-		if (
-			not spec.get("quality")
-			or not spec.get("color")
-			or not cint(spec.get("gsm") or 0)
-			or flt(spec.get("width_inch") or 0) <= 0
-			or flt(spec.get("meter_per_roll") or 0) <= 0
-		):
-			spr_row = frappe.db.get_value(
-				"Shaft Production Run Item",
-				{"batch_no": bn},
-				_spr_item_query_fields(),
-				as_dict=True,
-			)
-			if spr_row:
-				merged = dict(spr_row)
-				# Prefer non-empty TA line values, fill gaps from SPR
-				for k in ("quality", "color", "gsm", "width_inch", "meter_per_roll", "meter_roll", "item_code"):
-					if ln.get(k) not in (None, "", 0, 0.0):
-						merged[k] = ln.get(k)
-				spec = _roll_spec_dict(merged, merged.get("item_code") or ln.get("item_code"))
+		# Meters: always rebuild from SPR/Batch so planned meter_roll (3020) does not
+		# override actual produced_length_mtrs (1650) on short rolls.
+		if spr_row:
+			merged = dict(spr_row)
+			for k in ("quality", "color", "gsm", "width_inch", "item_code"):
+				if ln.get(k) not in (None, "", 0, 0.0):
+					merged[k] = ln.get(k)
+			merged["batch_no"] = bn
+			spec = _roll_spec_dict(merged, merged.get("item_code") or ln.get("item_code"))
+		elif flt(spec.get("meter_per_roll") or 0) <= 0:
+			spec["meter_per_roll"] = _roll_actual_meters({"batch_no": bn}, bn)
 		qty = flt(ln.get("qty") or 0)
 		party = _cstr(ln.get("party_code") or "")
+		gross = flt((spr_row or {}).get("gross_weight") or 0)
+		if gross <= 0 and frappe.db.has_column("Batch", "custom_gross_weight"):
+			gross = flt(frappe.db.get_value("Batch", bn, "custom_gross_weight") or 0)
+		if gross <= 0:
+			gross = qty
+		net = qty
+		if spr_row and flt(spr_row.get("net_weight") or 0) > 0:
+			net = flt(spr_row.get("net_weight"))
 		rolls.append(
 			{
 				"batch_no": bn,
 				"item_code": _cstr(ln.get("item_code")),
 				"party_code": party,
 				"order_code": party,
-				"net_weight": qty,
-				"gross_weight": qty,
+				"net_weight": net,
+				"gross_weight": gross,
 				"meter_per_roll": flt(spec.get("meter_per_roll") or 0),
 				**spec,
 			}
@@ -2755,7 +3014,35 @@ def get_transfer_approval_roll_list(approval_name=None, stock_entry=None):
 			if not _cstr(r.get("party_code") or r.get("order_code")):
 				r["party_code"] = header_order
 				r["order_code"] = header_order
-	return {"approval_name": name, "rolls": rolls, "order_code": header_order}
+
+	# Mark scanned from linked Stock Entry lines (kanban Scanned / Unscanned filters).
+	ste_name = ste or _cstr(frappe.db.get_value("Transfer Approval", name, "stock_entry") or "")
+	scanned_by_batch = {}
+	if ste_name and frappe.db.exists("Stock Entry", ste_name):
+		se = frappe.get_doc("Stock Entry", ste_name)
+		for row in se.items or []:
+			bn = _cstr(row.get("batch_no"))
+			if not bn:
+				continue
+			scanned_by_batch[bn] = 1 if _transfer_ste_row_is_scanned(row) else 0
+	for r in rolls:
+		bn = _cstr(r.get("batch_no"))
+		flag = cint(scanned_by_batch.get(bn) or 0)
+		r["scanned"] = flag
+		r["custom_scanned"] = flag
+
+	if scan_filter == "scanned":
+		rolls = [r for r in rolls if cint(r.get("scanned") or 0)]
+	elif scan_filter == "unscanned":
+		rolls = [r for r in rolls if not cint(r.get("scanned") or 0)]
+
+	return {
+		"approval_name": name,
+		"stock_entry": ste_name,
+		"scan_filter": scan_filter or "all",
+		"rolls": rolls,
+		"order_code": header_order,
+	}
 
 
 def stock_entry_requires_logistics_scan(stock_entry):

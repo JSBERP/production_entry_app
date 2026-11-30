@@ -138,14 +138,14 @@
             </tbody>
           </table>
         </div>
-        <div class="tl-batch-summary-bar" v-if="batchPickerTotals.count">
-          <span>{{ batchPickerTotals.count }} batch(es)</span>
-          <span><strong>{{ formatQty(batchPickerTotals.qty) }} Kg</strong> total</span>
+        <div class="tl-batch-summary-bar" v-if="batchOptions.length">
+          <span>No of rolls: <strong>{{ batchPickerTotals.count }}</strong> / {{ batchOptions.length }}</span>
+          <span>Total weight: <strong>{{ formatQty(batchPickerTotals.qty) }}</strong> / {{ formatQty(batchPickerTotals.totalQty) }} Kg</span>
         </div>
         <div class="tl-batch-panel-foot">
           <button type="button" class="cc-clear-btn" @click="closeBatchPicker">Cancel</button>
           <button type="button" class="cc-save-arrange-btn" :disabled="!batchApplyEnabled" @click="applyBatches">
-            Apply {{ batchPickerTotals.count || "" }} batch(es)
+            Apply {{ batchPickerTotals.count || "" }} roll(s)
           </button>
         </div>
       </div>
@@ -254,10 +254,12 @@ const batchApplyEnabled = computed(() => {
 });
 
 const batchPickerTotals = computed(() => {
-  const picked = batchOptions.value.filter((b) => b.selected && ltn(b.qty) > 0);
+  const all = batchOptions.value;
+  const picked = all.filter((b) => b.selected && ltn(b.qty) > 0);
   return {
     count: picked.length,
     qty: picked.reduce((a, b) => a + ltn(b.qty), 0),
+    totalQty: all.reduce((a, b) => a + (ltn(b.available_qty) || ltn(b.qty)), 0),
   };
 });
 
@@ -481,7 +483,15 @@ async function loadCompanies() {
   companies.value = r.message || [];
   const names = new Set((companies.value || []).map((c) => c.name));
   if (!fromCompany.value || !names.has(fromCompany.value)) {
-    if (names.has("Jayashree Spun Bond - 1ZT")) {
+    let preferred = "";
+    try {
+      preferred = String(frappe.defaults.get_user_default("Company") || "").trim();
+    } catch (e) {
+      preferred = "";
+    }
+    if (preferred && names.has(preferred)) {
+      fromCompany.value = preferred;
+    } else if (names.has("Jayashree Spun Bond - 1ZT")) {
       fromCompany.value = "Jayashree Spun Bond - 1ZT";
     } else {
       fromCompany.value = (companies.value[0] || {}).name || "";
@@ -799,9 +809,18 @@ watch(fromCompany, (fc) => {
 .tl-batch-summary-bar {
   display: flex;
   justify-content: space-between;
+  align-items: center;
+  gap: 16px;
   margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #f0f9ff;
+  border: 1px solid #bae6fd;
   font-size: 13px;
-  font-weight: 600;
+  color: #0c4a6e;
+}
+.tl-batch-summary-bar strong {
+  font-weight: 700;
   color: #0369a1;
 }
 .tl-batch-panel-foot {

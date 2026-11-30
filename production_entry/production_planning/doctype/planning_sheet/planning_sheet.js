@@ -127,9 +127,25 @@ function ps_schedule_process_grid_columns(frm, delay) {
 	}
 }
 
+function ps_refresh_width_from_item(cdt, cdn) {
+	const row = locals[cdt] && locals[cdt][cdn];
+	if (!row || !row.item_code) return;
+	frappe.call({
+		method: "production_planning.scheduler_api.resolve_planning_row_width_inch",
+		args: { item_code: row.item_code, item_name: row.item_name || "" },
+		callback: function (r) {
+			const w = flt(r && r.message);
+			if (w > 0) {
+				frappe.model.set_value(cdt, cdn, "width_inch", w);
+			}
+		},
+	});
+}
+
 frappe.ui.form.on('Planning sheet Item', {
 	item_code(frm, cdt, cdn) {
 		ps_fill_design_from_item_code(frm, cdt, cdn);
+		ps_refresh_width_from_item(cdt, cdn);
 		ps_schedule_process_grid_columns(frm, 80);
 	},
 	custom_design_code(frm, cdt, cdn) {
@@ -140,6 +156,7 @@ frappe.ui.form.on('Planning sheet Item', {
 frappe.ui.form.on('Planning Table', {
 	item_code(frm, cdt, cdn) {
 		ps_fill_design_from_item_code(frm, cdt, cdn);
+		ps_refresh_width_from_item(cdt, cdn);
 		ps_schedule_process_grid_columns(frm, 80);
 	},
 	custom_design_code(frm, cdt, cdn) {

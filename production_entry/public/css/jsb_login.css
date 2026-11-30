@@ -1,0 +1,354 @@
+/* Jayashree Spun Bond — modern split login */
+
+@import url("https://fonts.googleapis.com/css2?family=Outfit:wght@400;500;600;700&family=Source+Serif+4:opsz,wght@8..60,500;8..60,600&display=swap");
+
+:root {
+	--jsb-green: #1a6b3c;
+	--jsb-green-deep: #0f3d24;
+	--jsb-green-mid: #247a48;
+	--jsb-accent: #8b1e1e;
+	--jsb-ink: #142018;
+	--jsb-muted: #5c6b60;
+	--jsb-line: #d5ddd7;
+	--jsb-paper: #f7faf7;
+	--jsb-white: #ffffff;
+	--jsb-radius: 10px;
+	--jsb-font: "Outfit", "Segoe UI", sans-serif;
+	--jsb-display: "Source Serif 4", Georgia, serif;
+}
+
+/* Full-bleed stage */
+html:has(.for-login),
+html.jsb-login-page,
+body.jsb-login-page,
+body[data-path="login"].jsb-login-page {
+	height: 100%;
+	margin: 0;
+	background: var(--jsb-paper) !important;
+	font-family: var(--jsb-font) !important;
+}
+
+body.jsb-login-page .navbar,
+body.jsb-login-page .web-footer,
+body.jsb-login-page footer.web-footer,
+body.jsb-login-page .page-breadcrumbs,
+body.jsb-login-page .page-header-wrapper {
+	display: none !important;
+}
+
+body.jsb-login-page #page-login,
+body.jsb-login-page .page-content-wrapper,
+body.jsb-login-page main.container,
+body.jsb-login-page .page_content {
+	max-width: none !important;
+	width: 100% !important;
+	padding: 0 !important;
+	margin: 0 !important;
+	min-height: 100vh;
+}
+
+body.jsb-login-page main.container {
+	display: block !important;
+}
+
+/* Shell: brand | form */
+.jsb-login-shell {
+	display: grid;
+	grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
+	min-height: 100vh;
+	width: 100%;
+	animation: jsb-shell-in 0.55s ease both;
+}
+
+@keyframes jsb-shell-in {
+	from {
+		opacity: 0;
+	}
+	to {
+		opacity: 1;
+	}
+}
+
+.jsb-login-brand {
+	position: relative;
+	display: flex;
+	flex-direction: column;
+	justify-content: center;
+	align-items: center;
+	padding: clamp(2rem, 5vw, 4rem);
+	background:
+		radial-gradient(ellipse 80% 60% at 20% 20%, rgba(255, 255, 255, 0.12), transparent 55%),
+		linear-gradient(155deg, var(--jsb-green-deep) 0%, var(--jsb-green) 48%, var(--jsb-green-mid) 100%);
+	color: #f4faf5;
+	overflow: hidden;
+	animation: jsb-brand-in 0.7s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes jsb-brand-in {
+	from {
+		opacity: 0;
+		transform: translateX(-18px);
+	}
+	to {
+		opacity: 1;
+		transform: translateX(0);
+	}
+}
+
+.jsb-login-brand::before {
+	content: "";
+	position: absolute;
+	inset: 0;
+	background-image:
+		repeating-linear-gradient(
+			-18deg,
+			transparent,
+			transparent 11px,
+			rgba(255, 255, 255, 0.03) 11px,
+			rgba(255, 255, 255, 0.03) 12px
+		);
+	pointer-events: none;
+}
+
+.jsb-login-brand-inner {
+	position: relative;
+	z-index: 1;
+	width: min(100%, 440px);
+	text-align: center;
+}
+
+.jsb-login-brand img.jsb-login-banner,
+.jsb-login-brand .jsb-login-banner {
+	width: 100% !important;
+	max-width: 440px !important;
+	height: auto !important;
+	max-height: none !important;
+	object-fit: contain !important;
+	border-radius: 8px !important;
+	background: #fff !important;
+	padding: 0.65rem 0.85rem !important;
+	margin: 0 auto !important;
+	display: block !important;
+	box-shadow: 0 12px 40px rgba(0, 0, 0, 0.18);
+}
+
+.jsb-login-brand-title,
+.jsb-login-brand-line {
+	display: none !important;
+}
+
+.jsb-login-brand-title {
+	font-family: var(--jsb-display);
+	font-size: clamp(1.55rem, 2.4vw, 2.05rem);
+	font-weight: 600;
+	letter-spacing: -0.02em;
+	line-height: 1.2;
+	margin: 0 0 0.55rem;
+	color: #fff;
+}
+
+.jsb-login-brand-line {
+	margin: 0 auto;
+	max-width: 28ch;
+	font-size: 0.98rem;
+	font-weight: 400;
+	line-height: 1.45;
+	color: rgba(244, 250, 245, 0.82);
+}
+
+.jsb-login-form-wrap {
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	padding: clamp(1.5rem, 4vw, 3rem);
+	background:
+		linear-gradient(180deg, #eef3ef 0%, var(--jsb-paper) 40%, #fbfcfb 100%);
+	animation: jsb-form-in 0.65s cubic-bezier(0.22, 1, 0.36, 1) 0.08s both;
+}
+
+@keyframes jsb-form-in {
+	from {
+		opacity: 0;
+		transform: translateY(14px);
+	}
+	to {
+		opacity: 1;
+		transform: translateY(0);
+	}
+}
+
+.jsb-login-form-wrap .for-login,
+.jsb-login-form-wrap .for-forgot,
+.jsb-login-form-wrap .for-signup,
+.jsb-login-form-wrap .for-email-login {
+	width: 100%;
+	max-width: 420px;
+	margin: 0 auto;
+	background: transparent;
+}
+
+/* Form surface — interaction container */
+.login-content.page-card {
+	background: var(--jsb-white) !important;
+	border: 1px solid var(--jsb-line) !important;
+	border-radius: var(--jsb-radius) !important;
+	box-shadow: 0 8px 28px rgba(20, 40, 28, 0.07) !important;
+	overflow: hidden;
+	max-width: 420px;
+	width: 100%;
+	margin: 0 auto !important;
+	padding: 1.75rem 1.6rem 1.5rem !important;
+}
+
+.page-card-head {
+	display: flex !important;
+	flex-direction: column !important;
+	align-items: flex-start !important;
+	gap: 0.35rem !important;
+	padding: 0 0 1.1rem !important;
+	text-align: left !important;
+	border-bottom: 1px solid var(--jsb-line);
+	margin-bottom: 1.25rem;
+}
+
+/* Logo lives on brand panel — hide duplicate in form head */
+.jsb-login-page .page-card-head .app-logo,
+.jsb-login-page .page-card-head img.app-logo {
+	display: none !important;
+}
+
+.page-card-head-text {
+	padding: 0 !important;
+	width: 100%;
+	text-align: left !important;
+}
+
+.page-card-head-text h4 {
+	font-family: var(--jsb-display) !important;
+	font-size: 1.65rem !important;
+	font-weight: 600 !important;
+	color: var(--jsb-ink) !important;
+	margin: 0 0 0.3rem !important;
+	letter-spacing: -0.02em;
+}
+
+.page-card-subtitle {
+	color: var(--jsb-muted) !important;
+	font-size: 0.95rem !important;
+	margin: 0 !important;
+	font-weight: 400 !important;
+}
+
+.page-card-body,
+.page-card-actions {
+	padding-left: 0 !important;
+	padding-right: 0 !important;
+}
+
+.jsb-login-page .form-label {
+	font-size: 0.82rem !important;
+	font-weight: 500 !important;
+	color: var(--jsb-muted) !important;
+	margin-bottom: 0.35rem !important;
+	letter-spacing: 0.01em;
+}
+
+.jsb-login-page .form-control {
+	border: 1px solid var(--jsb-line) !important;
+	border-radius: 8px !important;
+	padding: 0.7rem 0.9rem 0.7rem 2.4rem !important;
+	font-size: 0.95rem !important;
+	background: #fafcfa !important;
+	color: var(--jsb-ink) !important;
+	transition: border-color 0.18s ease, box-shadow 0.18s ease, background 0.18s ease;
+}
+
+.jsb-login-page .form-control:focus {
+	border-color: var(--jsb-green) !important;
+	background: #fff !important;
+	box-shadow: 0 0 0 3px rgba(26, 107, 60, 0.15) !important;
+	outline: none !important;
+}
+
+.jsb-login-page .btn-login.btn-default,
+.jsb-login-page .btn-login.btn-primary,
+.jsb-login-page button.btn-login {
+	background: var(--jsb-green) !important;
+	border-color: var(--jsb-green) !important;
+	color: #ffffff !important;
+	border-radius: 8px !important;
+	font-weight: 600 !important;
+	font-size: 0.98rem !important;
+	padding: 0.75rem 1rem !important;
+	letter-spacing: 0.01em;
+	transition: background 0.18s ease, transform 0.15s ease;
+}
+
+.jsb-login-page .btn-login.btn-default:hover,
+.jsb-login-page .btn-login.btn-primary:hover,
+.jsb-login-page button.btn-login:hover {
+	background: var(--jsb-green-deep) !important;
+	border-color: var(--jsb-green-deep) !important;
+	color: #ffffff !important;
+	transform: translateY(-1px);
+}
+
+.btn-login-with-email-link,
+.for-login-with-email-link {
+	display: none !important;
+}
+
+.forgot-password-message a {
+	color: var(--jsb-muted) !important;
+	font-size: 0.88rem !important;
+	transition: color 0.15s ease;
+}
+
+.forgot-password-message a:hover {
+	color: var(--jsb-green) !important;
+}
+
+.sign-up-message a {
+	color: var(--jsb-green) !important;
+	font-weight: 600;
+}
+
+/* Stacked on smaller screens */
+@media (max-width: 900px) {
+	.jsb-login-shell {
+		grid-template-columns: 1fr;
+		min-height: 100vh;
+	}
+
+	.jsb-login-brand {
+		min-height: auto;
+		padding: 1.75rem 1.25rem 1.5rem;
+		justify-content: flex-end;
+	}
+
+	.jsb-login-brand img.jsb-login-banner,
+	.jsb-login-brand .jsb-login-banner {
+		max-width: 280px !important;
+		margin-bottom: 0 !important;
+		padding: 0.45rem 0.55rem !important;
+		border-radius: 8px !important;
+		background: #fff !important;
+	}
+
+	.jsb-login-brand-title {
+		font-size: 1.35rem;
+	}
+
+	.jsb-login-brand-line {
+		font-size: 0.9rem;
+	}
+
+	.jsb-login-form-wrap {
+		padding: 1.25rem 1rem 2rem;
+		align-items: flex-start;
+	}
+
+	.login-content.page-card {
+		padding: 1.35rem 1.15rem 1.25rem !important;
+	}
+}

@@ -80,10 +80,26 @@ def _expand_quotation_item_caps(doc) -> None:
 
 def sales_order_validate(doc, method=None):
 	_expand_quotation_item_caps(doc)
+	try:
+		from production_entry.production_planning.sheet_size_field_sync import (
+			sync_sales_order_items_from_quotation,
+		)
+
+		sync_sales_order_items_from_quotation(doc)
+	except Exception:
+		frappe.log_error(frappe.get_traceback(), "sheet_size_field_sync:sales_order_validate")
 
 
 def sales_order_before_submit(doc, method=None):
 	_expand_quotation_item_caps(doc)
+	try:
+		from production_entry.production_planning.sheet_size_field_sync import (
+			sync_sales_order_items_from_quotation,
+		)
+
+		sync_sales_order_items_from_quotation(doc)
+	except Exception:
+		frappe.log_error(frappe.get_traceback(), "sheet_size_field_sync:sales_order_before_submit")
 
 
 class JSBSalesOrder(SalesOrder):

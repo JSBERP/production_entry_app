@@ -35,22 +35,53 @@ def _color_key(color: str) -> str:
 
 
 def _load_quality_mix_map() -> dict[str, list[float]]:
+	"""PP / filler / PPA / antistatic parts per quality.
+
+	Live Quality Master stores ratios on child table Mixing Prioritization
+	(polypropelene, filler, modifier, antistatic). Legacy pp_kgs fields are often 0.
+	"""
 	out: dict[str, list[float]] = {}
 	try:
-		rows = frappe.get_all(
-			"Quality Master",
-			fields=["quality_name", "pp_kgs", "filler_kgs", "ppa_kgs", "antistatic_kgs"],
+		# Prefer Mixing Prioritization (first row per quality)
+		mix_rows = frappe.db.sql(
+			"""
+			SELECT parent, polypropelene, filler, modifier, antistatic
+			FROM `tabMixing Prioritization`
+			WHERE IFNULL(parent, '') != ''
+			ORDER BY parent ASC, idx ASC
+			""",
+			as_dict=True,
 		)
-		for r in rows or []:
-			key = _quality_key(r.get("quality_name"))
-			if not key:
+		for r in mix_rows or []:
+			key = _quality_key(r.get("parent"))
+			if not key or key in out:
 				continue
 			out[key] = [
+				flt(r.get("polypropelene")),
+				flt(r.get("filler")),
+				flt(r.get("modifier")),
+				flt(r.get("antistatic")),
+			]
+
+		# Fallback / fill gaps from legacy kg columns on Quality Master
+		rows = frappe.get_all(
+			"Quality Master",
+			fields=["name", "quality_name", "pp_kgs", "filler_kgs", "ppa_kgs", "antistatic_kgs"],
+		)
+		for r in rows or []:
+			key = _quality_key(r.get("quality_name") or r.get("name"))
+			if not key:
+				continue
+			legacy = [
 				flt(r.get("pp_kgs")),
 				flt(r.get("filler_kgs")),
 				flt(r.get("ppa_kgs")),
 				flt(r.get("antistatic_kgs")),
 			]
+			if key not in out:
+				out[key] = legacy
+			elif sum(out[key]) <= 0 and sum(legacy) > 0:
+				out[key] = legacy
 	except Exception:
 		pass
 	return out
@@ -116,10 +147,18 @@ def _resolve_filler_item(quality: str, is_rice_bag_customer: bool = False) -> st
 
 def resolve_fabric_item_code(quality, color, gsm, width_inch) -> dict:
 	"""Build process-100 fabric item code from masters."""
+	want = flt(width_inch)
 	details = get_mix_item_details(quality, color, gsm, str(width_inch))
 	if not details:
 		frappe.throw(_("Could not resolve fabric item code for quality {0}, color {1}.").format(quality, color))
+	# Prefer the generated width closest to the requested cut (guards against
+	# legacy parsers that split "31.5" into 31 + 5).
 	row = details[0]
+	best_d = abs(flt(row.get("width_inch") or 0) - want) if want > 0 else 0
+	for cand in details[1:]:
+		d = abs(flt(cand.get("width_inch") or 0) - want)
+		if d < best_d:
+			row, best_d = cand, d
 	return {
 		"item_code": row.get("item_code"),
 		"item_name": row.get("item_name"),
@@ -217,7 +256,10 @@ def _build_bom_lines(quality, color, gsm, color_code: str = "", is_rice_bag_cust
 		if not frappe.db.exists("Item", rm):
 			frappe.throw(_("Raw material {0} not found. Create it before fabric BOM.").format(rm))
 
-	ratios = mix_map.get(q_key, [100.0, 35.0, 0.2, 0.2])
+	defaults = [100.0, 35.0, 0.2, 0.2]
+	ratios = mix_map.get(q_key) or defaults
+	if sum(flt(x) for x in ratios[:4]) <= 0:
+		ratios = defaults
 	parts_pp = flt(ratios[0] if len(ratios) > 0 else 100.0)
 	parts_fl = flt(ratios[1] if len(ratios) > 1 else 35.0)
 	parts_ppa = flt(ratios[2] if len(ratios) > 2 else 0.2)
@@ -294,6 +336,245 @@ def ensure_nonwoven_fabric_bom(
 	return bom.name
 
 
+def _qm_mixing_ratios(quality: str) -> dict[str, float]:
+	"""First Mixing Prioritization row for quality (PP / filler / modifier / antistatic / dana)."""
+	q = _cstr(quality)
+	defaults = {"pp": 100.0, "filler": 35.0, "modifier": 0.2, "antistatic": 0.2, "dana": 0.0}
+	if not q:
+		return defaults
+	row = frappe.db.sql(
+		"""
+		SELECT polypropelene, filler, modifier, antistatic, dana
+		FROM `tabMixing Prioritization`
+		WHERE parent = %s
+		ORDER BY idx ASC
+		LIMIT 1
+		""",
+		q,
+		as_dict=True,
+	)
+	if not row:
+		# case-insensitive parent match
+		row = frappe.db.sql(
+			"""
+			SELECT polypropelene, filler, modifier, antistatic, dana
+			FROM `tabMixing Prioritization`
+			WHERE UPPER(parent) = %s
+			ORDER BY idx ASC
+			LIMIT 1
+			""",
+			_quality_key(q),
+			as_dict=True,
+		)
+	if not row:
+		return defaults
+	r = row[0]
+	out = {
+		"pp": flt(r.get("polypropelene")),
+		"filler": flt(r.get("filler")),
+		"modifier": flt(r.get("modifier")),
+		"antistatic": flt(r.get("antistatic")),
+		"dana": flt(r.get("dana")),
+	}
+	if out["pp"] + out["filler"] <= 0:
+		return defaults
+	return out
+
+
+def _qm_priority_item(quality: str, gsm: float, table: str, field: str = "priority_1") -> str:
+	"""Pick PP/Filler priority_1 from Quality Master child tables for GSM band."""
+	q = _cstr(quality)
+	g = flt(gsm)
+	if not q or not frappe.db.table_exists(table):
+		return ""
+	rows = frappe.db.sql(
+		f"""
+		SELECT `{field}` AS item_code, from_gsm, to_gsm, industry, type
+		FROM `tab{table}`
+		WHERE parent = %s OR UPPER(parent) = %s
+		ORDER BY idx ASC
+		""",
+		(q, _quality_key(q)),
+		as_dict=True,
+	)
+	if not rows:
+		return ""
+	# Prefer Packaging / Category 1 matching GSM
+	for prefer_industry in (True, False):
+		for r in rows:
+			if prefer_industry and _cstr(r.get("industry")).upper() not in ("PACKAGING", ""):
+				continue
+			lo = flt(r.get("from_gsm") or 0)
+			hi = flt(r.get("to_gsm") or 9999)
+			if lo <= g <= hi:
+				ic = _cstr(r.get("item_code"))
+				if ic and frappe.db.exists("Item", ic):
+					return ic
+	ic = _cstr(rows[0].get("item_code"))
+	return ic if ic and frappe.db.exists("Item", ic) else ""
+
+
+def get_trial_rm_picker_context(warehouse=None, quality=None, gsm=None, color=None, company=None):
+	"""RM picker for Trail Order: stock in Raw Material WH + Quality Master defaults."""
+	warehouse = _cstr(warehouse)
+	quality = _cstr(quality)
+	gsm = flt(gsm)
+	color = _cstr(color)
+	company = _cstr(company) or frappe.defaults.get_global_default("company")
+
+	ratios = _qm_mixing_ratios(quality)
+	pp_def = _qm_priority_item(quality, gsm, "PP Priority") or _resolve_pp_item(quality, gsm)
+	fl_def = _qm_priority_item(quality, gsm, "Filler Priority") or _resolve_filler_item(quality)
+	mod_def = "SA - 1004001" if frappe.db.exists("Item", "SA - 1004001") else ""
+	anti_def = "SA - 1004002" if frappe.db.exists("Item", "SA - 1004002") else ""
+
+	mb_def = ""
+	ldr = 1.1
+	if color:
+		cm = frappe.db.get_value(
+			"Colour Master",
+			color,
+			["item_code", "masterbatch_ldr_"],
+			as_dict=True,
+		) or {}
+		mb_def = _cstr(cm.get("item_code"))
+		ldr = flt(cm.get("masterbatch_ldr_") or 1.1) or 1.1
+
+	# Stocked RM in warehouse
+	stocked: list[dict] = []
+	seen: set[str] = set()
+	if warehouse and frappe.db.exists("Warehouse", warehouse):
+		for r in frappe.db.sql(
+			"""
+			SELECT b.item_code, i.item_name, i.item_group, SUM(b.actual_qty) AS qty
+			FROM `tabBin` b
+			INNER JOIN `tabItem` i ON i.name = b.item_code
+			WHERE b.warehouse = %s AND b.actual_qty > 0 AND IFNULL(i.disabled, 0) = 0
+			GROUP BY b.item_code, i.item_name, i.item_group
+			ORDER BY i.item_name ASC
+			""",
+			warehouse,
+			as_dict=True,
+		) or []:
+			ic = _cstr(r.item_code)
+			if not ic or ic in seen:
+				continue
+			seen.add(ic)
+			stocked.append(
+				{
+					"item_code": ic,
+					"item_name": _cstr(r.item_name) or ic,
+					"item_group": _cstr(r.item_group),
+					"qty": flt(r.qty),
+					"label": f"{ic} — {_cstr(r.item_name) or ic} (stock {flt(r.qty):.3f})",
+					"in_stock": 1,
+				}
+			)
+
+	# Fallback catalogue (Raw Material group) so empty bins still allow pick
+	for r in frappe.get_all(
+		"Item",
+		filters={"disabled": 0, "item_group": ["in", ["Raw Material", "In Process Item", "Consumable"]]},
+		fields=["item_code", "item_name", "item_group"],
+		limit=3000,
+	) or []:
+		ic = _cstr(r.item_code)
+		if not ic or ic in seen:
+			continue
+		seen.add(ic)
+		stocked.append(
+			{
+				"item_code": ic,
+				"item_name": _cstr(r.item_name) or ic,
+				"item_group": _cstr(r.item_group),
+				"qty": 0,
+				"label": f"{ic} — {_cstr(r.item_name) or ic}",
+				"in_stock": 0,
+			}
+		)
+
+	def _bucket(it: dict) -> str:
+		ic = (_cstr(it.get("item_code"))).upper()
+		nm = (_cstr(it.get("item_name"))).upper()
+		if "DANA" in nm or "DANA" in ic:
+			return "dana"
+		if ic.startswith("PP") or ic.startswith("1002"):
+			return "pp"
+		if ic.startswith("FL") or ic.startswith("1003"):
+			return "filler"
+		if ic.startswith("MB") or ic.startswith("1001"):
+			return "mb"
+		if ic.startswith("SA") or ic.startswith("1004") or "PPA" in nm or "ANTISTATIC" in nm or "ANTI" in nm:
+			if "ANTI" in nm or "ANTISTATIC" in nm:
+				return "antistatic"
+			if "PPA" in nm or "MODIFIER" in nm:
+				return "modifier"
+			return "sa"
+		return "other"
+
+	options = {
+		"pp": [],
+		"filler": [],
+		"modifier": [],
+		"antistatic": [],
+		"dana": [],
+		"mb": [],
+		"sa": [],
+		"other": [],
+		"all": stocked,
+	}
+	for it in stocked:
+		b = _bucket(it)
+		options[b].append(it)
+		if b == "sa":
+			# SA items usable as either modifier or antistatic
+			options["modifier"].append(it)
+			options["antistatic"].append(it)
+
+	# Ensure defaults appear in options
+	def _ensure(bucket: str, code: str):
+		code = _cstr(code)
+		if not code:
+			return
+		lst = options[bucket]
+		if any(_cstr(x.get("item_code")) == code for x in lst):
+			return
+		name = frappe.db.get_value("Item", code, "item_name") or code
+		lst.insert(
+			0,
+			{
+				"item_code": code,
+				"item_name": name,
+				"item_group": "Raw Material",
+				"qty": 0,
+				"label": f"{code} — {name}",
+				"in_stock": 0,
+			},
+		)
+
+	_ensure("pp", pp_def)
+	_ensure("filler", fl_def)
+	_ensure("modifier", mod_def)
+	_ensure("antistatic", anti_def)
+	_ensure("mb", mb_def)
+
+	return {
+		"source_warehouse": warehouse,
+		"company": company,
+		"ratios": ratios,
+		"defaults": {
+			"pp_item": pp_def,
+			"filler_item": fl_def,
+			"modifier_item": mod_def,
+			"antistatic_item": anti_def,
+			"dana_item": "",
+			"mb_item": mb_def,
+			"mb_ldr": ldr,
+		},
+		"options": options,
+	}
+
+
 @frappe.whitelist()
 def preview_fabric_bom(item_code, company=None, quality=None, color=None, gsm=None):
 	"""Return BOM line preview for UI."""
@@ -336,28 +617,34 @@ def preview_fabric_bom(item_code, company=None, quality=None, color=None, gsm=No
 	return {"bom": None, "lines": out, "ldr_percent": ldr_percent}
 
 
-def _recipe_payload_to_bom_lines(pp_rows, fl_rows, ad_rows, mb_rows, mb_ldr):
+def _recipe_payload_to_bom_lines(pp_rows, fl_rows, ad_rows, mb_rows, mb_ldr, dana_rows=None):
 	"""Normalize Smart-BOM-style recipe rows to per-1-Kg BOM lines."""
 	pp_rows = [r for r in (pp_rows or []) if _cstr(r.get("item_code")) and flt(r.get("qty")) > 0]
 	fl_rows = [r for r in (fl_rows or []) if _cstr(r.get("item_code")) and flt(r.get("qty")) > 0]
 	ad_rows = [r for r in (ad_rows or []) if _cstr(r.get("item_code")) and flt(r.get("qty")) > 0]
+	dana_rows = [r for r in (dana_rows or []) if _cstr(r.get("item_code")) and flt(r.get("qty")) > 0]
 	mb_rows = [r for r in (mb_rows or []) if _cstr(r.get("item_code"))]
 
-	if not pp_rows:
-		frappe.throw(_("At least one PP row with quantity is required."))
-
+	# All recipe fields are optional — build BOM from whatever the user filled.
 	pp_total = sum(flt(r.get("qty")) for r in pp_rows)
 	fl_total = sum(flt(r.get("qty")) for r in fl_rows)
 	ad_total = sum(flt(r.get("qty")) for r in ad_rows)
+	dana_total = sum(flt(r.get("qty")) for r in dana_rows)
 	ldr_percent = flt(mb_ldr) or 0
-	mb_kgs = ((pp_total + fl_total) * ldr_percent) / 100.0 if ldr_percent > 0 else 0
-	grand = pp_total + fl_total + ad_total + mb_kgs
+	mb_code = _cstr(mb_rows[0].get("item_code")) if mb_rows else ""
+	# LDR only applies when an MB item is also selected
+	mb_kgs = (
+		((pp_total + fl_total) * ldr_percent) / 100.0
+		if ldr_percent > 0 and mb_code
+		else 0
+	)
+	grand = pp_total + fl_total + ad_total + dana_total + mb_kgs
 	if grand <= 0:
-		frappe.throw(_("Total recipe weight must be greater than zero."))
+		frappe.throw(_("Add at least one raw material with quantity before saving the BOM."))
 	factor = 1.0 / grand
 
 	lines = []
-	for r in pp_rows:
+	for r in pp_rows + fl_rows + ad_rows + dana_rows:
 		lines.append(
 			{
 				"item_code": _cstr(r.get("item_code")),
@@ -365,26 +652,7 @@ def _recipe_payload_to_bom_lines(pp_rows, fl_rows, ad_rows, mb_rows, mb_ldr):
 				"uom": "Kg",
 			}
 		)
-	for r in fl_rows:
-		lines.append(
-			{
-				"item_code": _cstr(r.get("item_code")),
-				"qty": round(flt(r.get("qty")) * factor, 5),
-				"uom": "Kg",
-			}
-		)
-	for r in ad_rows:
-		lines.append(
-			{
-				"item_code": _cstr(r.get("item_code")),
-				"qty": round(flt(r.get("qty")) * factor, 5),
-				"uom": "Kg",
-			}
-		)
-	if mb_kgs > 0:
-		mb_code = _cstr(mb_rows[0].get("item_code")) if mb_rows else ""
-		if not mb_code:
-			frappe.throw(_("Masterbatch item is required when LDR is set."))
+	if mb_kgs > 0 and mb_code:
 		if not frappe.db.exists("Item", mb_code):
 			frappe.throw(_("Masterbatch item {0} not found.").format(mb_code))
 		lines.append({"item_code": mb_code, "qty": round(mb_kgs * factor, 5), "uom": "Kg"})
@@ -428,6 +696,7 @@ def create_fabric_bom_from_recipe(
 		payload.get("ad_rows"),
 		payload.get("mb_rows"),
 		payload.get("mb_ldr"),
+		dana_rows=payload.get("dana_rows"),
 	)
 
 	if not cint(force_new):

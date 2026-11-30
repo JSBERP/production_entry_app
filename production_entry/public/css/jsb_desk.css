@@ -1,0 +1,189 @@
+/* Jayashree Spun Bond — Desk branding */
+
+:root {
+	--jsb-icon: #0f3d2e;
+	--jsb-sidebar-logo: 40px;
+}
+
+/*
+ * Sidebar logo alignment:
+ * Frappe navbar height is 48px (--navbar-height).
+ * Keep sidebar header EXACTLY the same height and center a 40px logo in it.
+ */
+.body-sidebar .sidebar-header,
+.sidebar-header {
+	box-sizing: border-box !important;
+	height: var(--navbar-height, 48px) !important;
+	min-height: var(--navbar-height, 48px) !important;
+	max-height: var(--navbar-height, 48px) !important;
+	padding: 0 4px !important;
+	margin: 0 !important;
+	display: flex !important;
+	align-items: center !important;
+	justify-content: center !important;
+	overflow: hidden !important;
+	position: relative !important;
+	top: 0 !important;
+	transform: none !important;
+}
+
+.body-sidebar .sidebar-header .sidebar-item-icon,
+.sidebar-header .sidebar-item-icon {
+	box-sizing: border-box !important;
+	width: var(--jsb-sidebar-logo) !important;
+	height: var(--jsb-sidebar-logo) !important;
+	min-width: var(--jsb-sidebar-logo) !important;
+	min-height: var(--jsb-sidebar-logo) !important;
+	padding: 0 !important;
+	margin: 0 !important;
+	display: flex !important;
+	align-items: center !important;
+	justify-content: center !important;
+	background: transparent !important;
+	overflow: hidden !important;
+}
+
+.body-sidebar .sidebar-header .header-logo,
+.sidebar-header .header-logo {
+	box-sizing: border-box !important;
+	width: var(--jsb-sidebar-logo) !important;
+	height: var(--jsb-sidebar-logo) !important;
+	min-width: var(--jsb-sidebar-logo) !important;
+	min-height: var(--jsb-sidebar-logo) !important;
+	max-width: var(--jsb-sidebar-logo) !important;
+	max-height: var(--jsb-sidebar-logo) !important;
+	padding: 0 !important;
+	margin: 0 !important;
+	display: flex !important;
+	align-items: center !important;
+	justify-content: center !important;
+	overflow: hidden !important;
+	border-radius: 8px !important;
+	background: transparent !important;
+	line-height: 0 !important;
+}
+
+.body-sidebar .sidebar-header .header-logo img,
+.body-sidebar .sidebar-header img.jsb-brand-logo,
+.sidebar-header .header-logo img,
+.sidebar-header img.jsb-brand-logo {
+	box-sizing: border-box !important;
+	width: var(--jsb-sidebar-logo) !important;
+	height: var(--jsb-sidebar-logo) !important;
+	max-width: var(--jsb-sidebar-logo) !important;
+	max-height: var(--jsb-sidebar-logo) !important;
+	object-fit: contain !important;
+	object-position: center center !important;
+	display: block !important;
+	margin: 0 !important;
+	padding: 0 !important;
+	border: 0 !important;
+	border-radius: 8px !important;
+	background: transparent !important;
+	transform: none !important;
+	position: static !important;
+	top: auto !important;
+	left: auto !important;
+}
+
+/* Expanded sidebar: keep logo left-aligned but still vertically centered */
+.body-sidebar-container.expanded .sidebar-header {
+	justify-content: flex-start !important;
+	padding-left: 8px !important;
+}
+
+/* Title / navbar brand mark — keep larger (not sidebar) */
+.navbar-brand .app-logo,
+.navbar-home img,
+.navbar > .container img.app-logo {
+	height: 40px !important;
+	width: auto !important;
+	max-width: 140px !important;
+	object-fit: contain !important;
+	background: transparent !important;
+}
+
+/* Desktop home icons */
+.desktop-icon .icon-container,
+.desktop-icon .app-icon,
+.desktop-icon img.app-icon {
+	width: 56px !important;
+	height: 56px !important;
+	object-fit: contain !important;
+	border-radius: 14px !important;
+}
+
+/* Hide Frappe letter-tile fallback once JSB green SVG is injected */
+.desktop-icon .icon-container .jsb-desk-icon {
+	display: block !important;
+	background: transparent !important;
+}
+.desktop-icon .icon-container:has(img.jsb-desk-icon) .app-icon:not(img.jsb-desk-icon),
+.desktop-icon .icon-container:has(img.jsb-desk-icon) .icon-background,
+.desktop-icon .icon-container:has(img.jsb-desk-icon) .letter-icon,
+.desktop-icon.jsb-has-desk-icon .letter-icon,
+.desktop-icon.jsb-despatch-icon .letter-icon {
+	display: none !important;
+}
+
+.desktop-icon .icon-title,
+.desktop-icon-title {
+	color: var(--jsb-icon);
+}
+
+/* Sidebar chrome icons */
+.body-sidebar svg.es-icon,
+.body-sidebar .icon use,
+.workspace-sidebar .item-anchor svg,
+.workspace-sidebar .sidebar-item-icon svg,
+.standard-sidebar-item svg,
+.desk-sidebar svg {
+	color: var(--jsb-icon) !important;
+	stroke: var(--jsb-icon) !important;
+}
+
+/* Shortcut cards with persistent icon slot */
+.widget.shortcut-widget-box {
+	display: flex !important;
+	flex-direction: row !important;
+	align-items: center !important;
+	gap: 0.75rem !important;
+	min-height: 64px !important;
+	background: #ffffff !important;
+	border: 1px solid rgba(15, 61, 46, 0.12) !important;
+	border-radius: 12px !important;
+	padding: 0.65rem 0.85rem !important;
+}
+
+.widget.shortcut-widget-box .jsb-shortcut-icon {
+	flex: 0 0 40px !important;
+	width: 40px !important;
+	height: 40px !important;
+	border-radius: 10px !important;
+	background: rgba(15, 61, 46, 0.08) !important;
+	display: inline-flex !important;
+	align-items: center !important;
+	justify-content: center !important;
+	color: var(--jsb-icon) !important;
+	order: -1;
+}
+
+.widget.shortcut-widget-box .jsb-shortcut-icon svg,
+.widget.shortcut-widget-box .jsb-shortcut-icon .es-icon,
+.widget.shortcut-widget-box .jsb-shortcut-icon .icon {
+	width: 22px !important;
+	height: 22px !important;
+	color: var(--jsb-icon) !important;
+	stroke: var(--jsb-icon) !important;
+}
+
+.widget.shortcut-widget-box .widget-head,
+.widget.shortcut-widget-box .widget-title {
+	flex: 1 1 auto;
+	color: var(--jsb-icon) !important;
+}
+
+.widget.shortcut-widget-box:hover {
+	border-color: rgba(15, 61, 46, 0.35) !important;
+	box-shadow: 0 6px 18px rgba(15, 61, 46, 0.08);
+}

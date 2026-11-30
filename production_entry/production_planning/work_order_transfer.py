@@ -9,6 +9,16 @@ from frappe.utils import flt
 MANUAL_FG_PROCESSES = ("102", "103", "104", "105", "106", "107", "109", "251", "252")
 
 
+def is_printed_bopp_roll_item_code(item_code: str) -> bool:
+	"""Printed BOPP film rolls (PB-…) are picked by batch, same as fabric rolls."""
+	ic = str(item_code or "").strip().upper()
+	return ic.startswith("PB-")
+
+
+def needs_manual_roll_pick(item_code: str) -> bool:
+	return is_fabric_roll_item_code(item_code) or is_printed_bopp_roll_item_code(item_code)
+
+
 def is_fabric_roll_item_code(item_code: str) -> bool:
 	"""True only for process-100 fabric rolls (e.g. 1001030011001615), not PP / filler / dana."""
 	ic = str(item_code or "").strip().upper()
@@ -321,7 +331,7 @@ def wo_recompute_material_transferred_field(wo):
 def wo_has_fabric_batch_rm(wo) -> bool:
 	for row in wo.required_items or []:
 		ic = str(row.item_code or "").strip()
-		if not is_fabric_roll_item_code(ic) or flt(row.required_qty or 0) <= 0:
+		if not needs_manual_roll_pick(ic) or flt(row.required_qty or 0) <= 0:
 			continue
 		try:
 			if frappe.db.get_value("Item", ic, "has_batch_no"):
@@ -382,7 +392,7 @@ def auto_material_transfer(work_order=None, fabric_batch_picks=None, **kwargs):
 		need_fabric = False
 		for row in wo.required_items or []:
 			ic = str(row.item_code or "").strip()
-			if not is_fabric_roll_item_code(ic):
+			if not needs_manual_roll_pick(ic):
 				continue
 			req = flt(row.required_qty)
 			already = flt(rm_map.get(ic) or 0)
@@ -391,7 +401,7 @@ def auto_material_transfer(work_order=None, fabric_batch_picks=None, **kwargs):
 				break
 		if need_fabric:
 			frappe.throw(
-				"Select fabric roll batches, then Start Transfer. "
+				"Select rolls for each fabric and printed BOPP item, then Start Transfer. "
 				"PP and other raw materials are transferred automatically."
 			)
 		fg_manual = False
@@ -417,13 +427,13 @@ def auto_material_transfer(work_order=None, fabric_batch_picks=None, **kwargs):
 		already = flt(rm_map.get(item_code) or 0.0)
 		remaining = max(0.0, req_qty - already)
 		fabric = is_fabric_roll_item_code(item_code)
-		use_manual_fabric = fg_manual and fabric
-		fabric_pool = picks_pool_for_item(fabric_picks, item_code) if use_manual_fabric else []
+		manual_roll = fg_manual and needs_manual_roll_pick(item_code)
+		fabric_pool = picks_pool_for_item(fabric_picks, item_code) if manual_roll else []
 		# Whole-roll fabric may exceed or fall short of BOM remaining; still transfer the picks.
 		if remaining <= 1e-9 and not fabric_pool:
 			continue
 
-		source_wh = source_warehouse_for_row(wo, row, fabric)
+		source_wh = source_warehouse_for_row(wo, row, manual_roll or fabric)
 		has_batch = frappe.db.get_value("Item", item_code, "has_batch_no")
 
 		if not has_batch:
@@ -437,18 +447,18 @@ def auto_material_transfer(work_order=None, fabric_batch_picks=None, **kwargs):
 			items_added = True
 			continue
 
-		if not use_manual_fabric:
+		if not manual_roll:
 			total = get_total_qty(item_code, source_wh)
 			if total < remaining:
 				frappe.throw(
 					f"{item_code} need remaining {flt(remaining, 4)} stock {total} in {source_wh}"
 				)
 
-		if use_manual_fabric:
+		if manual_roll:
 			pool = fabric_pool
 			if not pool:
 				frappe.throw(
-					f"Select batches for fabric item {item_code}. PP and other RM transfer automatically."
+					f"Select rolls for {item_code}. PP and other raw materials transfer automatically."
 				)
 			allocated = 0.0
 			for pick in pool:

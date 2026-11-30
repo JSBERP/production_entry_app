@@ -56,7 +56,7 @@ PRINT_HTML = r"""
     <thead>
       <tr>
         <th class="sms-sno" rowspan="2">S.NO</th>
-        <th class="sms-hg-pp" colspan="1">{{ p.ink_label or 'BOPP Ink' }}</th>
+        <th class="sms-hg-pp" colspan="1">{{ p.ink_label or 'Ink' }}</th>
         {% if p.materials.EthylAcetate %}<th class="sms-hg-filler" colspan="1">Ethyl Acetate</th>{% endif %}
         {% if p.materials.Toluene %}<th class="sms-hg-filler" colspan="1">Toluene</th>{% endif %}
         {% if p.materials.IsoButanol %}<th class="sms-hg-filler" colspan="1">Iso Butanol</th>{% endif %}

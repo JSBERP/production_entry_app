@@ -26,7 +26,7 @@ from production_entry.production_planning.scheduler_api import (
 
 # Operator can cover these from warehouse stock.
 # 100 is the base fabric: stock there skips fabric production and the next process stays open.
-# Printed BOPP and Oeko-Tex non woven are never offered.
+# Oeko-Tex non woven is never offered. Printed BOPP rolls can be covered from stock.
 STOCK_CHECK_PROCESSES = frozenset(
 	{
 		"100",
@@ -127,8 +127,6 @@ def _stock_check_excluded(row) -> bool:
 	ic = _cstr(row.get("item_code"))
 	if not ic:
 		return True
-	if _is_printed_bopp_item_code(ic) or ic.upper().startswith("PB"):
-		return True
 	if _is_oekotex_nonwoven(row):
 		return True
 	return False
@@ -142,6 +140,9 @@ def _stock_check_process(row) -> str:
 def _stock_check_row_allowed(row) -> bool:
 	if _stock_check_excluded(row):
 		return False
+	ic = _cstr(row.get("item_code"))
+	if _is_printed_bopp_item_code(ic) or ic.upper().startswith("PB"):
+		return True
 	return _stock_check_process(row) in STOCK_CHECK_PROCESSES
 
 
@@ -278,6 +279,18 @@ def query_batches_all_warehouses(item_code: str) -> list[dict]:
 		except Exception:
 			pass
 
+	# Length (Mtrs) from Batch.custom_meter — used to refresh Planned Items meter/roll.
+	meter_by_batch = {}
+	batch_names = sorted({bn for (bn, _wh) in acc.keys() if bn})
+	if batch_names and frappe.db.has_column("Batch", "custom_meter"):
+		for br in frappe.get_all(
+			"Batch",
+			filters={"name": ["in", batch_names]},
+			fields=["name", "custom_meter"],
+			limit_page_length=0,
+		) or []:
+			meter_by_batch[_cstr(br.get("name"))] = flt(br.get("custom_meter") or 0)
+
 	out = []
 	for (bn, wh), q in acc.items():
 		co = wh_company.get(wh) or ""
@@ -288,20 +301,126 @@ def query_batches_all_warehouses(item_code: str) -> list[dict]:
 				"company": co,
 				"company_name": frappe.db.get_value("Company", co, "company_name") if co else co,
 				"qty": flt(q, 3),
+				"meter_per_roll": flt(meter_by_batch.get(bn) or 0),
+				"custom_meter": flt(meter_by_batch.get(bn) or 0),
 			}
 		)
 	out.sort(key=lambda x: flt(x.get("qty") or 0), reverse=True)
 	return out
 
 
+def _meters_from_selected_batches(batches: list[dict]) -> tuple[float, int]:
+	"""Return (total_meters, roll_count) from selected stock batches."""
+	picks = list(batches or [])
+	n = len(picks)
+	if n <= 0:
+		return 0.0, 0
+	total = 0.0
+	for b in picks:
+		m = flt(b.get("meter_per_roll") or b.get("custom_meter") or 0)
+		if m <= 0:
+			bn = _cstr(b.get("batch_no"))
+			if bn and frappe.db.exists("Batch", bn) and frappe.db.has_column("Batch", "custom_meter"):
+				m = flt(frappe.db.get_value("Batch", bn, "custom_meter") or 0)
+		total += m
+	return flt(total), n
+
+
 def _pick_best_batch(batches: list[dict], required_qty: float) -> dict | None:
+	covering = _pick_covering_batches(batches, required_qty)
+	return covering[0] if len(covering) == 1 else None
+
+
+def _pick_covering_batches(batches: list[dict], required_qty: float) -> list[dict]:
+	"""Largest rolls first, until the selected quantity covers the requirement."""
 	need = flt(required_qty)
 	if need <= 0 or not batches:
-		return None
+		return []
+	picked = []
+	total = 0.0
 	for b in batches:
-		if flt(b.get("qty") or 0) + 1e-9 >= need:
-			return b
-	return None
+		if total + 1e-9 >= need:
+			break
+		picked.append(b)
+		total += flt(b.get("qty") or 0)
+	if total + 1e-9 < need:
+		return []
+	return picked
+
+
+def _resolve_selected_batches(selection, batches: list[dict]) -> list[dict]:
+	sel = selection or {}
+	raw = sel.get("batches")
+	if raw is None and sel.get("batch_no"):
+		raw = [sel]
+	if isinstance(raw, str):
+		try:
+			raw = json.loads(raw or "[]")
+		except Exception:
+			raw = []
+	if not isinstance(raw, list):
+		return []
+	found = []
+	used = set()
+	for choice in raw:
+		if not isinstance(choice, dict):
+			continue
+		bn = _cstr(choice.get("batch_no"))
+		wh = _cstr(choice.get("warehouse"))
+		if not bn or not wh:
+			continue
+		for b in batches:
+			key = (_cstr(b.get("batch_no")), _cstr(b.get("warehouse")))
+			if key in used:
+				continue
+			if key == (bn, wh):
+				found.append(b)
+				used.add(key)
+				break
+	return found
+
+
+def _stock_batches_text(batches: list[dict]) -> str:
+	lines = []
+	for b in batches or []:
+		lines.append(
+			"{0} | {1} | {2} | {3}".format(
+				_cstr(b.get("batch_no")),
+				flt(b.get("qty") or 0, 3),
+				_cstr(b.get("warehouse")),
+				_cstr(b.get("company_name") or b.get("company")),
+			)
+		)
+	return "\n".join(lines)
+
+
+def _ensure_stock_batches_field():
+	"""Store every selected roll. The batch Link field can hold only one."""
+	if frappe.db.has_column("Planning Table", "custom_stock_batches") and frappe.db.has_column(
+		"Planning sheet Item", "custom_stock_batches"
+	):
+		return
+	from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
+
+	create_custom_fields(
+		{
+			dt: [
+				{
+					"fieldname": "custom_stock_batches",
+					"label": "Stock Rolls",
+					"fieldtype": "Small Text",
+					"insert_after": "custom_stock_company",
+					"read_only": 1,
+					"in_list_view": 0,
+				}
+			]
+			for dt in ("Planning Table", "Planning sheet Item")
+		},
+		ignore_validate=True,
+		update=True,
+	)
+	frappe.clear_cache(doctype="Planning Table")
+	frappe.clear_cache(doctype="Planning sheet Item")
 
 
 def _board_label_for_process(proc: str) -> str:
@@ -331,7 +450,8 @@ def _build_stock_row_context(row, so_fg_by_soi, so_line_order, parent_first=Fals
 	batches = query_batches_all_warehouses(ic)
 	total_avail = flt(sum(flt(b.get("qty") or 0) for b in batches), 3)
 	sufficient = total_avail + 1e-9 >= required if required > 0 else False
-	best = _pick_best_batch(batches, required)
+	covering = _pick_covering_batches(batches, required)
+	best = covering[0] if covering else None
 	return {
 		"planning_table_row": row.get("name"),
 		"item_code": ic,
@@ -346,6 +466,7 @@ def _build_stock_row_context(row, so_fg_by_soi, so_line_order, parent_first=Fals
 		"stock_locked": cint(row.get("custom_stock_locked") or 0),
 		"batches": batches,
 		"proposed_batch": best,
+		"proposed_batches": covering,
 		"sort_key": _planning_row_sort_key(row, so_line_order, parent_first, so_fg_by_soi),
 		"production_rank": _production_sort_rank(ic),
 	}
@@ -430,17 +551,10 @@ def _preview_one_selection(row, all_rows, selection=None) -> dict:
 	sel = selection or {}
 	required = flt(row.get("qty") or 0)
 	batches = query_batches_all_warehouses(_cstr(row.get("item_code")))
-	batch_no = _cstr(sel.get("batch_no"))
-	warehouse = _cstr(sel.get("warehouse"))
-	pick = None
-	if batch_no and warehouse:
-		for b in batches:
-			if b.get("batch_no") == batch_no and b.get("warehouse") == warehouse:
-				pick = b
-				break
-	if not pick:
-		pick = _pick_best_batch(batches, required)
-	can_apply = bool(pick and flt(pick.get("qty") or 0) + 1e-9 >= required)
+	picks = _resolve_selected_batches(sel, batches)
+	selected_qty = flt(sum(flt(b.get("qty") or 0) for b in picks), 3)
+	pick = picks[0] if picks else None
+	can_apply = bool(picks)
 	proc = _item_process_prefix(row.get("item_code"))
 	cascade = []
 	for cn in _cascade_descendant_row_names(row, all_rows):
@@ -467,7 +581,9 @@ def _preview_one_selection(row, all_rows, selection=None) -> dict:
 		"required_qty": flt(required, 3),
 		"uom": _cstr(row.get("uom")),
 		"can_apply": can_apply,
+		"selected_qty": selected_qty,
 		"proposed_batch": pick,
+		"proposed_batches": picks,
 		"batches": batches,
 		"cascade": cascade,
 	}
@@ -496,7 +612,9 @@ def preview_planning_sheet_stock_apply(
 		for row in all_rows:
 			built = _build_stock_row_context(row, so_fg_by_soi, so_line_order, parent_first)
 			if built and built.get("sufficient"):
-				preview_lines.append(_preview_one_selection(row, all_rows, built.get("proposed_batch")))
+				preview_lines.append(
+					_preview_one_selection(row, all_rows, {"batches": built.get("proposed_batches") or []})
+				)
 	else:
 		for sel in _parse_selections(selections_json):
 			rn = _cstr(sel.get("planning_table_row") or sel.get("name"))
@@ -539,16 +657,50 @@ def _mirror_stock_to_psi(planning_sheet_name: str, pt_row: dict, values: dict):
 	frappe.db.set_value("Planning sheet Item", names[0], values, update_modified=False)
 
 
-def _apply_stock_to_row(planning_sheet_name: str, pt_name: str, batch_info: dict, cascade: bool = False):
+def _meter_values_from_batches(batches: list[dict]) -> dict:
+	"""Build meter / meter_per_roll / no_of_rolls from selected Batch.custom_meter values."""
+	out = {}
+	total_m, n_rolls = _meters_from_selected_batches(batches)
+	if n_rolls <= 0:
+		return out
+	if frappe.db.has_column("Planning Table", "no_of_rolls"):
+		out["no_of_rolls"] = n_rolls
+	if total_m > 0:
+		if frappe.db.has_column("Planning Table", "meter"):
+			out["meter"] = cint(round(total_m)) if abs(total_m - round(total_m)) < 1e-6 else flt(total_m)
+		if frappe.db.has_column("Planning Table", "meter_per_roll"):
+			avg_m = flt(total_m) / float(n_rolls)
+			out["meter_per_roll"] = (
+				cint(round(avg_m)) if abs(avg_m - round(avg_m)) < 1e-6 else flt(avg_m)
+			)
+	return out
+
+
+def _apply_stock_to_row(planning_sheet_name: str, pt_name: str, batch_info: dict, cascade: bool = False, batches=None):
 	if cascade:
+		# Cascade only locks movement=Stock (hide from board). Do NOT copy another
+		# item's batch meters/rolls onto this row — each stocked item uses its own picks.
 		batch_info = {}
+		batches = []
+	batches = list(batches or ([] if not batch_info else [batch_info]))
+	first = batches[0] if batches else (batch_info or {})
 	values = {
 		PLANNING_MOVEMENT_TYPE_FIELD: MOVEMENT_STOCK,
 		"custom_stock_locked": 1,
-		"custom_stock_batch_no": _cstr(batch_info.get("batch_no")),
-		"custom_stock_warehouse": _cstr(batch_info.get("warehouse")),
-		"custom_stock_company": _cstr(batch_info.get("company")),
+		"custom_stock_batch_no": _cstr(first.get("batch_no")),
+		"custom_stock_warehouse": _cstr(first.get("warehouse")),
+		"custom_stock_company": _cstr(first.get("company")),
 	}
+	if frappe.db.has_column("Planning Table", "custom_stock_batches"):
+		values["custom_stock_batches"] = _stock_batches_text(batches)
+	if not cascade and batches:
+		selected_qty = flt(sum(flt(b.get("qty") or 0) for b in batches), 3)
+		if selected_qty > 0:
+			values["qty"] = selected_qty
+		# Refresh Length / Length-per-roll / No of Rolls from THIS row's selected batches.
+		meter_vals = _meter_values_from_batches(batches)
+		if meter_vals:
+			values.update(meter_vals)
 	frappe.db.set_value("Planning Table", pt_name, values, update_modified=False)
 	row = frappe.db.get_value(
 		"Planning Table",
@@ -571,19 +723,21 @@ def apply_planning_sheet_stock_selections(
 	planning_sheet_name = _cstr(planning_sheet_name)
 	if not planning_sheet_name:
 		frappe.throw(_("Planning Sheet is required."))
+	_ensure_stock_batches_field()
 	preview = preview_planning_sheet_stock_apply(planning_sheet_name, selections_json, mode="manual")
 	applied = []
 	for pl in preview.get("preview_lines") or []:
 		if not pl.get("can_apply"):
 			continue
-		pick = pl.get("proposed_batch") or {}
+		picks = pl.get("proposed_batches") or []
+		pick = picks[0] if picks else (pl.get("proposed_batch") or {})
 		pt_name = _cstr(pl.get("planning_table_row"))
-		_apply_stock_to_row(planning_sheet_name, pt_name, pick)
+		_apply_stock_to_row(planning_sheet_name, pt_name, pick, batches=picks)
 		applied.append(pt_name)
 		for c in pl.get("cascade") or []:
 			cn = _cstr(c.get("planning_table_row"))
 			if cn and cn not in applied:
-				_apply_stock_to_row(planning_sheet_name, cn, pick, cascade=True)
+				_apply_stock_to_row(planning_sheet_name, cn, pick, cascade=True, batches=picks)
 				applied.append(cn)
 	frappe.db.commit()
 	return {"status": "ok", "applied_rows": applied, "count": len(applied)}
@@ -594,19 +748,21 @@ def apply_planning_sheet_stock_auto(planning_sheet_name: str | None = None, conf
 	if not cint(confirmed):
 		frappe.throw(_("Confirm stock assignment before applying."), title=_("Confirmation required"))
 	planning_sheet_name = _cstr(planning_sheet_name)
+	_ensure_stock_batches_field()
 	preview = preview_planning_sheet_stock_apply(planning_sheet_name, selections_json="[]", mode="auto")
 	applied = []
 	for pl in preview.get("preview_lines") or []:
 		if not pl.get("can_apply"):
 			continue
-		pick = pl.get("proposed_batch") or {}
+		picks = pl.get("proposed_batches") or []
+		pick = picks[0] if picks else (pl.get("proposed_batch") or {})
 		pt_name = _cstr(pl.get("planning_table_row"))
-		_apply_stock_to_row(planning_sheet_name, pt_name, pick)
+		_apply_stock_to_row(planning_sheet_name, pt_name, pick, batches=picks)
 		applied.append(pt_name)
 		for c in pl.get("cascade") or []:
 			cn = _cstr(c.get("planning_table_row"))
 			if cn and cn not in applied:
-				_apply_stock_to_row(planning_sheet_name, cn, pick, cascade=True)
+				_apply_stock_to_row(planning_sheet_name, cn, pick, cascade=True, batches=picks)
 				applied.append(cn)
 	frappe.db.commit()
 	return {"status": "ok", "applied_rows": applied, "count": len(applied)}
@@ -643,6 +799,8 @@ def clear_planning_sheet_stock(planning_sheet_name: str | None = None, planning_
 			"custom_stock_warehouse": "",
 			"custom_stock_company": "",
 		}
+		if frappe.db.has_column("Planning Table", "custom_stock_batches"):
+			values["custom_stock_batches"] = ""
 		frappe.db.set_value("Planning Table", rn, values, update_modified=False)
 		_mirror_stock_to_psi(planning_sheet_name, row, values)
 		cleared.append(rn)
@@ -673,6 +831,8 @@ def revert_unconfirmed_stock_on_planning_sheet(doc):
 		row["custom_stock_batch_no"] = ""
 		row["custom_stock_warehouse"] = ""
 		row["custom_stock_company"] = ""
+		if "custom_stock_batches" in row:
+			row["custom_stock_batches"] = ""
 		reverted.append(_cstr(row.get("item_code")) or table_label)
 
 	for row in doc.get("items") or []:

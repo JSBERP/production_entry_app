@@ -366,14 +366,14 @@ export function openSprManualJobDialog(opts) {
 					const defQ = _mjManualDefaultWoQty(line, nShafts, nRolls);
 					const itemName = String(line.item_name || "").trim();
 					const label =
-						String(line.item_code || "") + (itemName ? " — " + itemName.substring(0, 40) : "");
+						String(line.item_code || "") + (itemName ? " — " + itemName : "");
 					html += "<tr>";
 					html +=
 						'<td style="text-align:center;"><input type="checkbox" class="spr-manual-inc" data-idx="' +
 						idx +
 						'" checked /></td>';
 					html +=
-						'<td style="max-width:360px;white-space:normal;word-break:break-word;">' +
+						'<td style="min-width:280px;max-width:480px;white-space:normal;word-break:break-word;line-height:1.35;">' +
 						frappe.utils.escape_html(label) +
 						"</td>";
 					html += "<td>" + frappe.utils.escape_html(line.order_code || "") + "</td>";

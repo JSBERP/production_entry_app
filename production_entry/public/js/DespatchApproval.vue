@@ -8,7 +8,6 @@
       <div class="header-right" style="display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: flex-end">
         <div class="status-filter-row" aria-label="Filter by status">
           <button type="button" class="pill" :class="{ active: statusFilter === 'all' }" @click="statusFilter = 'all'">All</button>
-          <button type="button" class="pill" :class="{ active: statusFilter === 'pending' }" @click="statusFilter = 'pending'">Pending</button>
           <button type="button" class="pill" :class="{ active: statusFilter === 'draft' }" @click="statusFilter = 'draft'">Draft</button>
           <button type="button" class="pill" :class="{ active: statusFilter === 'approved' }" @click="statusFilter = 'approved'">Approved</button>
           <button type="button" class="pill" :class="{ active: statusFilter === 'rejected' }" @click="statusFilter = 'rejected'">Rejected</button>
@@ -130,6 +129,10 @@
             <div class="col-party">Order Code</div>
             <div class="col-color">Customer</div>
             <div class="col-quality">Item / Batch</div>
+            <div class="col-spec">Quality</div>
+            <div class="col-spec">Colour</div>
+            <div class="col-spec">GSM</div>
+            <div class="col-spec">Width</div>
             <div class="col-qty text-right">Net / Qty (Kg)</div>
           </div>
           <div class="draggable-container" ref="dragContainer">
@@ -146,6 +149,10 @@
                 {{ ln.item_code }}
                 <div class="sub-text text-muted mono">{{ ln.batch_no }}</div>
               </div>
+              <div class="col-spec">{{ ln.quality || "—" }}</div>
+              <div class="col-spec">{{ ln.color || "—" }}</div>
+              <div class="col-spec">{{ ln.gsm || "—" }}</div>
+              <div class="col-spec">{{ ln.width_inch || "—" }}</div>
               <div class="col-qty text-right font-weight-bold">{{ formatQty(ln.net_weight || ln.qty) }}</div>
             </div>
           </div>
@@ -173,11 +180,18 @@
 import { computed, nextTick, onMounted, ref, watch } from "vue";
 
 const API = "production_entry.production_planning.despatch_logistics";
-const APPROVER_ROLES = ["System Manager", "Manufacturing Manager", "Administrator"];
+const APPROVER_ROLES = [
+  "System Manager",
+  "Manufacturing Manager",
+  "Administrator",
+  "Co-ordinator",
+  "Coordinator",
+  "Despatch/Transfer Approver",
+];
 
 const loading = ref(false);
 const busy = ref(false);
-const statusFilter = ref("pending");
+const statusFilter = ref("draft");
 const fromDate = ref(frappe.datetime.get_today());
 const toDate = ref(frappe.datetime.get_today());
 const orderFilter = ref("");
@@ -208,8 +222,7 @@ function matchesFilter(item) {
   const f = statusFilter.value;
   if (f === "all") return true;
   const st = String(item.status || "").trim();
-  if (f === "pending") return isPending(st);
-  if (f === "draft") return st === "Draft";
+  if (f === "draft" || f === "pending") return isPending(st);
   if (f === "approved") return st === "Approved";
   if (f === "rejected") return st === "Rejected";
   return true;
@@ -434,7 +447,9 @@ watch(statusFilter, () => {
 
 onMounted(() => {
   const opts = frappe.route_options || {};
-  if (opts.status_filter) statusFilter.value = opts.status_filter;
+  if (opts.status_filter) {
+    statusFilter.value = opts.status_filter === "pending" ? "draft" : opts.status_filter;
+  }
   if (opts.order_code) orderFilter.value = opts.order_code;
   if (opts.from_date) fromDate.value = opts.from_date;
   if (opts.to_date) toDate.value = opts.to_date;
@@ -695,9 +710,17 @@ onMounted(() => {
   flex: 1.2;
 }
 .col-quality {
-  flex: 1.5;
+  flex: 1.2;
   color: #64748b;
   font-size: 13px;
+  min-width: 110px;
+}
+.col-spec {
+  flex: 0.7;
+  min-width: 64px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #334155;
 }
 .col-qty {
   width: 90px;

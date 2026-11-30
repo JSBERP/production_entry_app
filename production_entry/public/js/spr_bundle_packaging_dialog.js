@@ -60,7 +60,82 @@ function _bpFormatWidthLabel(w) {
 	if (fw <= 0) {
 		return "";
 	}
-	return Math.abs(fw - Math.round(fw)) < 0.001 ? String(Math.round(fw)) : fw.toFixed(1);
+	// Keep quarter-inch precision (2.25), do not collapse to 2 or 2.3.
+	if (Math.abs(fw - Math.round(fw)) < 0.001) {
+		return String(Math.round(fw));
+	}
+	const two = Math.round(fw * 100) / 100;
+	return String(two);
+}
+
+function _bpWidthLooksTruncated(coarse, precise) {
+	const cw = _bpFlt(coarse);
+	const pw = _bpFlt(precise);
+	if (cw <= 0 || pw <= 0) {
+		return false;
+	}
+	if (Math.abs(pw - cw) < 0.001) {
+		return false;
+	}
+	// Precise must be the fuller value (2.25 vs 2, 62.5 vs 62).
+	// Never treat 6 as a truncation of 5.5 (round(5.5)===6) or upgrade 6 → 63 (shaft total).
+	if (pw <= cw) {
+		return false;
+	}
+	if (pw - cw >= 1.0) {
+		return false;
+	}
+	// Whole-inch truncation: 2 vs 2.25, 62 vs 62.5
+	if (Math.abs(cw - Math.trunc(pw)) < 0.05) {
+		return true;
+	}
+	// One-decimal truncation (2.2 vs 2.25).
+	if (Math.abs(cw - Math.round(pw * 10) / 10) < 0.05) {
+		return true;
+	}
+	return false;
+}
+
+function _bpPreferPreciseWidth(raw, candidates) {
+	const cw = _bpFlt(raw);
+	if (cw <= 0) {
+		return 0;
+	}
+	const list = (candidates || []).map(_bpFlt).filter((w) => w > 0);
+	for (const pw of list) {
+		if (Math.abs(pw - cw) < 0.001) {
+			return Math.round(pw * 100) / 100;
+		}
+		if (_bpWidthLooksTruncated(cw, pw)) {
+			return Math.round(pw * 100) / 100;
+		}
+	}
+	return Math.round(cw * 100) / 100;
+}
+
+function _bpPreciseCandidates(jp, widthsByJob) {
+	const out = [];
+	const seen = new Set();
+	function add(w) {
+		const fw = _bpFlt(w);
+		if (fw <= 0) {
+			return;
+		}
+		const key = String(Math.round(fw * 1000) / 1000);
+		if (seen.has(key)) {
+			return;
+		}
+		seen.add(key);
+		out.push(fw);
+	}
+	((jp && (jp.widths || (widthsByJob && widthsByJob[jp.job_id]) || [])) || []).forEach(add);
+	const comboWs = jp && jp.combination_text ? _bpParseCombination(jp.combination_text) : [];
+	comboWs.forEach(add);
+	// Shaft total_width (e.g. 63) is NOT a roll width — only use it when no segment widths exist.
+	if (jp && jp.total_width_available && !out.length) {
+		add(jp.total_width_available);
+	}
+	return out;
 }
 
 function _bpJobLabel(j) {
@@ -129,8 +204,9 @@ function _bpResolveJob(jobPickVal, jobById, jobByLabel) {
 function _bpCollectWidthOptions(jp, widthsByJob, rollItems, segs) {
 	const out = [];
 	const seen = new Set();
+	const precise = _bpPreciseCandidates(jp, widthsByJob);
 	function add(w) {
-		const fw = _bpFlt(w);
+		const fw = _bpPreferPreciseWidth(w, precise);
 		if (fw <= 0) {
 			return;
 		}
@@ -141,7 +217,7 @@ function _bpCollectWidthOptions(jp, widthsByJob, rollItems, segs) {
 		seen.add(key);
 		out.push(fw);
 	}
-	(jp.widths || widthsByJob[jp.job_id] || []).forEach(add);
+	precise.forEach(add);
 	_bpParseCombination(jp.combination_text).forEach(add);
 	(segs || []).forEach((s) => {
 		add(s.width_inch);
@@ -158,7 +234,9 @@ function _bpCollectWidthOptions(jp, widthsByJob, rollItems, segs) {
 			}
 		}
 	});
-	return out.sort((a, b) => a - b);
+	// Drop truncated siblings if a more precise width exists (2.2 vs 2.25).
+	const filtered = out.filter((w) => !out.some((other) => other !== w && _bpWidthLooksTruncated(w, other)));
+	return filtered.sort((a, b) => a - b);
 }
 
 /**
@@ -533,14 +611,18 @@ export function openSprBundlePackagingDialog(opts) {
 						"</th></tr></thead><tbody>";
 					uniqueSegs.forEach((s) => {
 						const net = s.net_kg_per_shaft != null ? _bpFlt(s.net_kg_per_shaft).toFixed(2) : "—";
-						const ic = [s.item_code || "", (s.item_name || "").substring(0, 28)].join(" ").trim();
+						const code = String(s.item_code || "").trim();
+						const fullName = String(s.item_name || "").trim();
+						const ic = [code, fullName].filter(Boolean).join(" — ");
 						html +=
 							"<tr><td><strong>" +
-							_bpFlt(s.width_inch).toFixed(1) +
+							_bpFormatWidthLabel(
+								_bpPreferPreciseWidth(s.width_inch, _bpPreciseCandidates(jp, widthsByJob))
+							) +
 							'"</strong></td><td>' +
 							net +
-							"</td><td>" +
-							frappe.utils.escape_html(ic) +
+							'</td><td style="min-width:220px;max-width:420px;white-space:normal;word-break:break-word;line-height:1.35;">' +
+							frappe.utils.escape_html(ic || "—") +
 							"</td></tr>";
 					});
 					html += "</tbody></table>";

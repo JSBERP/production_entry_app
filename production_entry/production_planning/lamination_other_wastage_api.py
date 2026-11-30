@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
 """Lamination Other Wastage — one document per date + shift + unit + shaft.
 
-Used by Lamination Production Entry Other Waste dialog (not saved on SPR).
-Default rows: WASTE - 012 … 016 and WASTE - 006.
+Used by Lamination / Slitting / Flexo Production Entry Other Waste dialog (not saved on SPR).
+Lamination defaults: WASTE - 003, 006, 007, 008, 009.
+Slitting / Flexo default: WASTE - 006 (Input Fabric Waste) only.
 """
 
 from __future__ import annotations
@@ -18,16 +19,16 @@ CHILD = "Other Wastages"
 
 # Fixed lamination other-waste items (auto-filled on first open)
 LAMINATION_DEFAULT_WASTE_ITEMS = (
-	"WASTE - 012",
-	"WASTE - 013",
-	"WASTE - 014",
-	"WASTE - 015",
-	"WASTE - 016",
-	"WASTE - 006",
+	"WASTE - 003",  # Lamination Trim
+	"WASTE - 006",  # Input Fabric Waste
+	"WASTE - 007",  # LD Waste
+	"WASTE - 008",  # Output Lamination Waste
+	"WASTE - 009",  # Film Waste
 )
 
-# Slitting other waste is a single item.
-SLITTING_DEFAULT_WASTE_ITEMS = ("WASTE - 012",)
+# Slitting / Flexo other waste is a single item.
+SLITTING_DEFAULT_WASTE_ITEMS = ("WASTE - 006",)
+FABRIC_ONLY_WASTE_PROFILES = ("slitting", "flexo")
 
 
 def _cstr(val) -> str:
@@ -70,11 +71,16 @@ def _item_details(item_code: str) -> dict:
 
 
 def _waste_profile(profile) -> str:
-	return "slitting" if _cstr(profile).lower() == "slitting" else "lamination"
+	p = _cstr(profile).lower().replace("-", "_").replace(" ", "_")
+	if p in ("slitting",):
+		return "slitting"
+	if p in ("flexo", "printing", "flexo_printing", "flexo_print"):
+		return "flexo"
+	return "lamination"
 
 
 def _profile_item_codes(profile) -> tuple:
-	if _waste_profile(profile) == "slitting":
+	if _waste_profile(profile) in FABRIC_ONLY_WASTE_PROFILES:
 		return SLITTING_DEFAULT_WASTE_ITEMS
 	return LAMINATION_DEFAULT_WASTE_ITEMS
 
@@ -116,7 +122,20 @@ def _row_payload(row) -> dict:
 	}
 
 
-def _doc_payload(doc) -> dict:
+def _doc_payload(doc, profile=None) -> dict:
+	allowed = set(_profile_item_codes(profile)) if profile is not None else None
+	rows = []
+	for r in doc.items or []:
+		payload = _row_payload(r)
+		if allowed is not None and payload.get("item_code") not in allowed:
+			continue
+		rows.append(payload)
+	# If profile rows missing from doc, still surface defaults (qty 0)
+	if allowed is not None:
+		have = {r.get("item_code") for r in rows}
+		for raw in _default_rows(profile):
+			if raw["item_code"] not in have:
+				rows.append(raw)
 	return {
 		"name": doc.name,
 		"run_date": str(doc.run_date or ""),
@@ -124,7 +143,8 @@ def _doc_payload(doc) -> dict:
 		"custom_unit": doc.custom_unit or "",
 		"shaft": _normalize_shaft(doc.shaft),
 		"gsm_shift_session": doc.gsm_shift_session or "",
-		"rows": [_row_payload(r) for r in (doc.items or [])],
+		"rows": rows,
+		"waste_profile": _waste_profile(profile) if profile is not None else "lamination",
 	}
 
 
@@ -227,7 +247,7 @@ def get_lamination_other_wastage(
 	doc_name=None,
 	waste_profile=None,
 ):
-	"""Load or preview Other Wastage. Lamination uses six items; slitting uses WASTE - 012 only."""
+	"""Load or preview Other Wastage. Lamination: 003/006/007/008/009; slitting/flexo: 006 only."""
 	profile = _waste_profile(waste_profile)
 	found = _find_doc(
 		run_date=run_date,
@@ -239,13 +259,13 @@ def get_lamination_other_wastage(
 	)
 	if found:
 		doc = frappe.get_doc(DOCTYPE, found)
-		# Keep defaults present even on older docs
+		# Keep defaults present even on older docs; fabric-only profiles drop extra items
 		before = [( _cstr(getattr(r, "item_code", None)), flt(getattr(r, "quantity", None) or 0)) for r in (doc.items or [])]
 		_ensure_default_items(doc, profile)
 		after = [( _cstr(getattr(r, "item_code", None)), flt(getattr(r, "quantity", None) or 0)) for r in (doc.items or [])]
 		if after != before:
 			doc.save(ignore_permissions=True)
-		return _doc_payload(doc)
+		return _doc_payload(doc, profile)
 
 	# Preview (not yet saved)
 	return {
@@ -309,4 +329,4 @@ def save_lamination_other_wastage(
 		)
 	doc.save(ignore_permissions=True)
 	frappe.db.commit()
-	return _doc_payload(doc)
+	return _doc_payload(doc, profile)

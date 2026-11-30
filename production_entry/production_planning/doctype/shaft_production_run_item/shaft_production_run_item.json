@@ -12,6 +12,8 @@
   "party_code",
   "quality",
   "color",
+  "custom_design_code",
+  "custom_design_name",
   "gsm",
   "custom_fabric_gsm",
   "custom_lam_gsm",
@@ -28,6 +30,12 @@
   "custom_sheet_size",
   "custom_planned_sheets_pcs",
   "custom_total_produced_sheets",
+  "custom_pcs_per_bundle",
+  "custom_bundle_per_bora",
+  "custom_total_pcs",
+  "custom_bora",
+  "custom_bora_size",
+  "custom_weight_per_bora",
   "custom_bag_size",
   "custom_planned_bag_pcs",
   "custom_achieved_bag_pcs",
@@ -88,6 +96,18 @@
    "in_list_view": 0,
    "label": "Color",
    "read_only": 1
+  },
+  {
+   "fieldname": "custom_design_code",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Design Code"
+  },
+  {
+   "fieldname": "custom_design_name",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Design Name"
   },
   {
    "fieldname": "gsm",
@@ -199,6 +219,50 @@
    "in_list_view": 0,
    "label": "Produced Sheets (PCS)",
    "precision": "0"
+  },
+  {
+   "fieldname": "custom_pcs_per_bundle",
+   "fieldtype": "Int",
+   "in_list_view": 0,
+   "label": "Pcs per Bundle"
+  },
+  {
+   "fieldname": "custom_bundle_per_bora",
+   "fieldtype": "Int",
+   "in_list_view": 0,
+   "label": "Bundle per Bora"
+  },
+  {
+   "fieldname": "custom_total_pcs",
+   "fieldtype": "Float",
+   "in_list_view": 0,
+   "label": "Total Pcs",
+   "precision": "0",
+   "read_only": 1
+  },
+  {
+   "fieldname": "custom_bora",
+   "fieldtype": "Link",
+   "in_list_view": 0,
+   "label": "Bora",
+   "options": "Bora Packing"
+  },
+  {
+   "fetch_from": "custom_bora.bora_size",
+   "fieldname": "custom_bora_size",
+   "fieldtype": "Data",
+   "in_list_view": 0,
+   "label": "Bora Size",
+   "read_only": 1
+  },
+  {
+   "fetch_from": "custom_bora.weight_per_bora",
+   "fieldname": "custom_weight_per_bora",
+   "fieldtype": "Float",
+   "in_list_view": 0,
+   "label": "Weight per Bora",
+   "precision": "3",
+   "read_only": 1
   },
   {
    "fieldname": "custom_bag_size",

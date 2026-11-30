@@ -1,0 +1,46 @@
+{
+	"app": "production_entry",
+	"charts": [],
+	"content": "[{\"id\":\"despatch_header\",\"type\":\"header\",\"data\":{\"text\":\"<span class=\\\"h4\\\"><b>Despatch</b></span>\",\"col\":12}},{\"id\":\"sc_logistics_kanban\",\"type\":\"shortcut\",\"data\":{\"shortcut_name\":\"Logistics Kanban\",\"shortcut_type\":\"Page\",\"shortcut_url\":\"logistics-kanban\",\"label\":\"Logistics Kanban\",\"col\":4}},{\"id\":\"sc_fg_stock_report\",\"type\":\"shortcut\",\"data\":{\"shortcut_name\":\"FG Stock Report\",\"shortcut_type\":\"Report\",\"shortcut_url\":\"FG Stock Report\",\"label\":\"FG Stock Report\",\"col\":4}}]",
+	"creation": "2026-10-30 18:00:00.000000",
+	"custom_blocks": [],
+	"docstatus": 0,
+	"doctype": "Workspace",
+	"for_user": "",
+	"hide_custom": 1,
+	"icon": "truck",
+	"idx": 0,
+	"is_hidden": 0,
+	"label": "Despatch",
+	"links": [],
+	"modified": "2026-11-14 12:55:00.000000",
+	"modified_by": "Administrator",
+	"module": "Production Planning",
+	"name": "Despatch",
+	"number_cards": [],
+	"owner": "Administrator",
+	"parent_page": "",
+	"public": 1,
+	"quick_lists": [],
+	"restrict_to_domain": "",
+	"roles": [],
+	"sequence_id": 92,
+	"shortcuts": [
+		{
+			"doc_view": "",
+			"icon": "kanban",
+			"label": "Logistics Kanban",
+			"link_to": "logistics-kanban",
+			"type": "Page"
+		},
+		{
+			"doc_view": "",
+			"icon": "package",
+			"label": "FG Stock Report",
+			"link_to": "FG Stock Report",
+			"type": "Report"
+		}
+	],
+	"title": "Despatch",
+	"type": "Workspace"
+}

@@ -5,7 +5,7 @@ import frappe
 
 
 def execute():
-	opts = "Despatch\nTransfer"
+	opts = "Despatch\nTransfer\nStock"
 	for dt in ("Planning Table", "Planning sheet Item"):
 		cf = frappe.db.get_value(
 			"Custom Field",

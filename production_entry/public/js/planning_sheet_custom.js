@@ -13,6 +13,43 @@ function ps_schedule_planning_grid_columns(frm, delay) {
 	}
 }
 
+/** Title-case Quality/Color for display (matching still uses UPPERCASE server-side). */
+function ps_to_planning_label_case(value) {
+	const s = String(value || '').trim();
+	if (!s) return '';
+	if (/[a-z]/.test(s)) return s;
+	return s
+		.split(/\s+/)
+		.map(function (word) {
+			if (!/[a-zA-Z]/.test(word)) return word;
+			return word.charAt(0).toUpperCase() + word.slice(1).toLowerCase();
+		})
+		.join(' ');
+}
+
+/** Normalize Quality/Color on board + items grids without forcing a save. */
+function ps_normalize_quality_color_labels(frm) {
+	if (!frm || !frm.doc) return;
+	let dirty = false;
+	['planned_items', 'items'].forEach(function (table) {
+		(frm.doc[table] || []).forEach(function (row) {
+			['quality', 'custom_quality', 'color', 'colour'].forEach(function (fn) {
+				if (!(fn in row) || row[fn] == null || row[fn] === '') return;
+				const cur = String(row[fn]).trim();
+				const nxt = ps_to_planning_label_case(cur);
+				if (nxt && nxt !== cur) {
+					row[fn] = nxt;
+					dirty = true;
+				}
+			});
+		});
+	});
+	if (dirty) {
+		frm.refresh_field('planned_items');
+		frm.refresh_field('items');
+	}
+}
+
 /** reload_doc then rebuild child grids (create / regenerate / sync). */
 function ps_reload_planning_sheet_doc(frm) {
 	if (!frm || typeof frm.reload_doc !== 'function') {
@@ -413,6 +450,7 @@ frappe.ui.form.on('Planning sheet', {
         if (pg && typeof pg.install_guards === 'function') {
             pg.install_guards(frm);
         }
+        ps_normalize_quality_color_labels(frm);
         ps_schedule_planning_grid_columns(frm, 80);
         ps_schedule_planning_grid_columns(frm, 400);
         registerWorkingSheetCuttingChangeBomButton(frm);

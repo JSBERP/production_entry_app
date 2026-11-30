@@ -101,7 +101,8 @@
         },
         {
             "fieldname": "gsm",
-            "fieldtype": "Int",
+            "fieldtype": "Float",
+            "precision": "2",
             "label": "GSM",
             "reqd": 1,
             "in_list_view": 0
@@ -255,7 +256,8 @@
         },
         {
             "fieldname": "custom_bopp_gsm",
-            "fieldtype": "Int",
+            "fieldtype": "Float",
+            "precision": "2",
             "label": "BOPP GSM",
             "read_only": 1,
             "in_list_view": 0
@@ -310,7 +312,7 @@
             "fieldname": "custom_movement_type",
             "fieldtype": "Select",
             "label": "Movement Type",
-            "options": "Despatch\nTransfer",
+            "options": "Despatch\nTransfer\nStock",
             "in_list_view": 0
         },
         {

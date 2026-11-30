@@ -47,17 +47,15 @@ const DESK_ROLL_WASTE_COLS = [
 	{ field: "source_roll", label: __("Source Roll") },
 ];
 
-/** Fixed GSM Running Patty columns — do not mirror full SPR child DocType. */
+/** Editable View Patty Wastage columns (per shaft). */
 const DESK_PATTY_COLS = [
-	{ field: "batch_no", label: __("Batch No") },
-	{ field: "job_id", label: __("Job ID") },
+	{ field: "order_code", label: __("Order Code") },
 	{ field: "quality", label: __("Quality") },
-	{ field: "color", label: __("Color") },
-	{ field: "gsm", label: __("GSM"), num: true },
-	{ field: "width_inch", label: __("Width"), num: true },
-	{ field: "meter_per_roll", label: __("Meter / Roll"), num: true },
-	{ field: "wastage", label: __("Wastage Qty"), num: true },
-	{ field: "net_wastage", label: __("Net Wastage"), num: true },
+	{ field: "color", label: __("Colour") },
+	{ field: "job_id", label: __("Job ID") },
+	{ field: "shaft_no", label: __("Shaft No"), num: true },
+	{ field: "auto_wastage_kg", label: __("Auto (Kg)"), num: true },
+	{ field: "manual_wastage_kg", label: __("Manual (Kg)"), num: true, editable: true },
 	{ field: "recycle_to_next", label: __("Recycle to Next"), check: true },
 ];
 
@@ -162,6 +160,16 @@ function _injectGwmStyles() {
   word-break: break-word;
 }
 .gwm-kv.gwm-kv-wide { grid-column: 1 / -1; }
+.gwm-patty-edit-table input.gwm-patty-manual {
+  width: 96px;
+  max-width: 100%;
+  display: inline-block;
+  text-align: right;
+}
+.gwm-patty-edit-table .gwm-patty-auto {
+  color: #64748b;
+  font-variant-numeric: tabular-nums;
+}
 .gwm-recycle-label {
   display: inline-flex;
   align-items: center;
@@ -439,9 +447,82 @@ function _normalizePattyRow(row) {
 		order_code: _val(row, "order_code", "party_code"),
 		party_code: _val(row, "party_code", "order_code"),
 		job_id: jobId,
+		shaft_no: (function () {
+			const ep = _cint(_val(row, "entry_pass_no"));
+			if (ep > 0) return ep;
+			const gs = _cint(_val(row, "gsm_shaft_no"));
+			if (gs > 0 && gs <= 40) return gs;
+			const sn = _cint(_val(row, "shaft_no"));
+			const nos = _cint(_val(row, "no_of_shafts"));
+			if (sn > 0 && sn <= 40 && sn !== nos) return sn;
+			return 1;
+		})(),
+		auto_wastage_kg: _valQty(
+			row,
+			"auto_wastage_kg",
+			"one_shaft_gross",
+			"one_shaft_wastage",
+			"one_shaft"
+		),
+		manual_wastage_kg: _valQty(row, "manual_wastage_kg"),
+		effective_wastage_kg: _valQty(row, "effective_wastage_kg"),
 		recycle_to_next: _cint(_val(row, "recycle_to_next", "custom_recycle_to_next")),
 	};
+	if (!_flt(normalized.effective_wastage_kg)) {
+		normalized.effective_wastage_kg = _flt(normalized.manual_wastage_kg)
+			? _flt(normalized.manual_wastage_kg)
+			: _flt(normalized.auto_wastage_kg);
+	}
+	if (!_flt(normalized.auto_wastage_kg) && _flt(normalized.wastage)) {
+		const shafts = Math.max(_cint(normalized.no_of_shafts) || 1, 1);
+		normalized.auto_wastage_kg = _flt(normalized.wastage) / shafts;
+	}
 	return normalized;
+}
+
+function _editablePattyTableHtml(rows, orderCode) {
+	const cols = DESK_PATTY_COLS;
+	const head = cols.map((c) => `<th class="${c.num ? "gwm-num" : ""}">${_esc(c.label)}</th>`).join("");
+	let body = "";
+	if (!rows.length) {
+		body = `<tr><td colspan="${cols.length}" class="gwm-empty">${__("No rows")}</td></tr>`;
+	} else {
+		body = rows
+			.map((raw) => {
+				const row = _normalizePattyRow(raw);
+				if (!row.order_code && orderCode) {
+					row.order_code = orderCode;
+				}
+				const rn = _esc(_printRowKey(row));
+				const checked = _cint(row.recycle_to_next) ? " checked" : "";
+				const auto = _fmtNum(row.auto_wastage_kg, 3);
+				const manual = _flt(row.manual_wastage_kg) ? _fmtNum(row.manual_wastage_kg, 3) : "";
+				return `<tr class="gwm-patty-edit-row" data-row-name="${rn}">
+					<td>${_esc(row.order_code || "—")}</td>
+					<td>${_esc(row.quality || "—")}</td>
+					<td>${_esc(row.color || "—")}</td>
+					<td>${_esc(row.job_id || "—")}</td>
+					<td class="gwm-num">${_esc(row.shaft_no || "—")}</td>
+					<td class="gwm-num gwm-patty-auto">${_esc(auto)}</td>
+					<td class="gwm-num">
+						<input type="number" step="0.001" min="0" class="form-control input-xs gwm-patty-manual"
+							data-row="${rn}" value="${_esc(manual)}" />
+					</td>
+					<td class="gwm-check">
+						<label class="gwm-recycle-label">
+							<input type="checkbox" class="gwm-recycle-next-cb gwm-patty-recycle" data-row="${rn}"${checked} />
+						</label>
+					</td>
+				</tr>`;
+			})
+			.join("");
+	}
+	return `<div class="gwm-table-wrap">
+		<table class="gwm-desk-table gwm-patty-edit-table">
+			<thead><tr>${head}</tr></thead>
+			<tbody>${body}</tbody>
+		</table>
+	</div>`;
 }
 
 function _printRowKey(row) {
@@ -807,18 +888,9 @@ async function _renderPattyWastageView(sprName, opts = {}) {
 		}
 		return row;
 	});
-	const pattyCols = DESK_PATTY_COLS.slice();
-	const isPreview =
-		table.source === "gsm_preview_from_spr" || table.source === "gsm_preview_from_roll_lines";
-	const fromJobsOnly = !!table.from_jobs_only;
-	let hint = isPreview
-		? __("Preview only — values are not the saved SPR table.")
-		: __("Fetched from Shaft Production Run tables (Running Patty Wastage / Recycled Wastage Details).");
-	if (fromJobsOnly || (isPreview && realRollCount <= 0)) {
-		hint = __(
-			"No saved Running Patty rows yet. Open the Shaft Production Run so wastage scripts can fill the table, then Refresh."
-		);
-	}
+	const hint = __(
+		"Auto weight is calculated per shaft. Enter Manual weight and Recycle to Next here, then Save. Recycled qty uses Manual if filled, otherwise Auto."
+	);
 	const warnHtml = warnings.length
 		? `<div class="gwm-warn">${warnings.map((w) => `<p>${_esc(String(w))}</p>`).join("")}</div>`
 		: "";
@@ -837,11 +909,7 @@ async function _renderPattyWastageView(sprName, opts = {}) {
 				<div class="gwm-card">
 					<p style="margin:0 0 10px;color:#64748b;font-size:13px">${hint}</p>
 					<div class="gwm-section-title">${__("Running Patty Wastage")}</div>
-					${_dataCardsHtml(rows, { kind: "patty", showPrint: true })}
-				</div>
-				<div class="gwm-card" style="margin-top:12px;">
-					<div class="gwm-section-title">${__("Table View")}</div>
-					${_deskTableHtml(pattyCols, rows, { showPrint: true })}
+					${_editablePattyTableHtml(rows, orderCode)}
 				</div>
 			</div>`
 			: `<div class="gwm-shell">${warnHtml}<div class="gwm-empty">${emptyMsg}</div></div>`;
@@ -996,8 +1064,23 @@ export async function openGsmWastageDialog(opts = {}) {
 	await _openRollWastage(sprRow.spr_name, sprRow, opts);
 }
 
+function _normalizeWasteProfile(profile) {
+	const p = String(profile || "")
+		.toLowerCase()
+		.replace(/[-\s]+/g, "_");
+	if (p === "slitting") return "slitting";
+	if (p === "flexo" || p === "printing" || p === "flexo_printing" || p === "flexo_print") return "flexo";
+	return "lamination";
+}
+
+function _isFabricOnlyWasteProfile(profile) {
+	const p = _normalizeWasteProfile(profile);
+	return p === "slitting" || p === "flexo";
+}
+
 function _otherWastageEditorHtml(rows, shaftVal, wasteProfile) {
-	const slitting = String(wasteProfile || "").toLowerCase() === "slitting";
+	const profile = _normalizeWasteProfile(wasteProfile);
+	const fabricOnly = _isFabricOnlyWasteProfile(profile);
 	const list = Array.isArray(rows) ? rows : [];
 	const shaft = _esc(shaftVal || "1");
 	const body = list.length
@@ -1020,6 +1103,12 @@ function _otherWastageEditorHtml(rows, shaftVal, wasteProfile) {
 				})
 				.join("")
 		: `<tr><td colspan="4" class="gwm-empty">${__("No default waste items.")}</td></tr>`;
+	const help =
+		profile === "flexo"
+			? "Flexo other waste is WASTE - 006 (Input Fabric Waste) only. Enter quantity and Save — stored as Other Wastage (not on SPR)."
+			: profile === "slitting"
+				? "Slitting other waste is WASTE - 006 (Input Fabric Waste) only. Enter quantity and Save — stored as Other Wastage (not on SPR)."
+				: "Lamination defaults: WASTE - 003, 006, 007, 008, 009. Enter quantity and Save — stored as Lamination Other Wastage (not on SPR).";
 	return `<div class="gwm-other-meta" style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:12px;align-items:end;">
 		<label style="font-size:12px;font-weight:600;">${__("Shaft")}
 			<input type="text" class="form-control input-sm gwm-other-shaft" value="${shaft}" style="width:90px;" />
@@ -1036,18 +1125,12 @@ function _otherWastageEditorHtml(rows, shaftVal, wasteProfile) {
 			<tbody>${body}</tbody>
 		</table>
 	</div>
-	<p style="margin:10px 0 0;color:#64748b;font-size:12px;">${__(
-		slitting
-			? "Slitting other waste is WASTE - 012 only. Enter quantity and Save — stored as Other Wastage (not on SPR)."
-			: "Lamination defaults: WASTE - 012 … 016 and WASTE - 006. Enter quantity and Save — stored as Lamination Other Wastage (not on SPR)."
-	)}</p>`;
+	<p style="margin:10px 0 0;color:#64748b;font-size:12px;">${__(help)}</p>`;
 }
 
 async function _openOtherWastages(sprName, sprRow, opts = {}) {
 	const OW_API = "production_entry.production_planning.lamination_other_wastage_api";
-	const wasteProfile = String(opts.wasteProfile || opts.waste_profile || "lamination").toLowerCase() === "slitting"
-		? "slitting"
-		: "lamination";
+	const wasteProfile = _normalizeWasteProfile(opts.wasteProfile || opts.waste_profile || "lamination");
 	const ctx = {
 		run_date: opts.runDate || opts.run_date || "",
 		shift: opts.shift || "",
@@ -1087,8 +1170,17 @@ async function _openOtherWastages(sprName, sprRow, opts = {}) {
 		return msg;
 	};
 
+	const filterRowsForProfile = (rows, profile) => {
+		const list = Array.isArray(rows) ? rows : [];
+		if (!_isFabricOnlyWasteProfile(profile)) return list.map((r) => ({ ...r }));
+		// Flexo / Slitting: only Input Fabric Waste (WASTE - 006)
+		return list
+			.filter((r) => String(r.item_code || "").trim().toUpperCase() === "WASTE - 006")
+			.map((r) => ({ ...r }));
+	};
+
 	let payload = await load();
-	let rows = (payload.rows || []).map((r) => ({ ...r }));
+	let rows = filterRowsForProfile(payload.rows || [], ctx.waste_profile);
 
 	const d = new frappe.ui.Dialog({
 		title:
@@ -1102,7 +1194,11 @@ async function _openOtherWastages(sprName, sprRow, opts = {}) {
 				fieldtype: "HTML",
 				options: `<div class="gwm-shell"><div class="gwm-card">
 					<div class="gwm-section-title">${__(
-						ctx.waste_profile === "slitting" ? "Slitting Other Wastage" : "Lamination Other Wastages"
+						ctx.waste_profile === "flexo"
+							? "Flexo Other Wastage"
+							: ctx.waste_profile === "slitting"
+								? "Slitting Other Wastage"
+								: "Lamination Other Wastages"
 					)}</div>
 					<div class="gwm-other-body">${_otherWastageEditorHtml(rows, ctx.shaft, ctx.waste_profile)}</div>
 				</div></div>`,
@@ -1140,7 +1236,7 @@ async function _openOtherWastages(sprName, sprRow, opts = {}) {
 				});
 				payload = r.message || {};
 				ctx.doc_name = payload.name || ctx.doc_name;
-				rows = (payload.rows || []).map((x) => ({ ...x }));
+				rows = filterRowsForProfile(payload.rows || [], ctx.waste_profile);
 				frappe.show_alert({
 					message: __("Saved {0}", [ctx.doc_name || __("Other Wastage")]),
 					indicator: "green",
@@ -1165,7 +1261,7 @@ async function _openOtherWastages(sprName, sprRow, opts = {}) {
 			const shaftVal = String($(this).val() || "1").trim() || "1";
 			try {
 				payload = await load(shaftVal);
-				rows = (payload.rows || []).map((x) => ({ ...x }));
+				rows = filterRowsForProfile(payload.rows || [], ctx.waste_profile);
 				d.$wrapper.find(".gwm-other-body").html(_otherWastageEditorHtml(rows, ctx.shaft, ctx.waste_profile));
 				bindShaftReload();
 			} catch (e) {
@@ -1178,15 +1274,62 @@ async function _openOtherWastages(sprName, sprRow, opts = {}) {
 	bindShaftReload();
 }
 
+function _collectPattyEdits($wrap) {
+	const updates = [];
+	$wrap.find(".gwm-patty-edit-row").each(function () {
+		const $tr = $(this);
+		const rowName = String($tr.attr("data-row-name") || "").trim();
+		if (!rowName || rowName.startsWith("preview::")) {
+			return;
+		}
+		const manualRaw = $tr.find(".gwm-patty-manual").val();
+		const manual = manualRaw === "" || manualRaw == null ? 0 : _flt(manualRaw);
+		const recycle = $tr.find(".gwm-patty-recycle").is(":checked") ? 1 : 0;
+		updates.push({
+			row_name: rowName,
+			manual_wastage_kg: manual,
+			recycle_to_next: recycle,
+		});
+	});
+	return updates;
+}
+
 async function _openRunningPattyWastage(sprName, sprRow, opts = {}) {
+	// Prefer desk override (loads after bundle) so shaft_no / entry_pass_no fixes apply without waiting on webpack.
+	if (typeof window.gsmOpenRunningPattyWastage === "function") {
+		return window.gsmOpenRunningPattyWastage(sprName, sprRow, opts);
+	}
 	const viewOpts = { sprRow, rollLines: opts.rollLines || [] };
 	const initial = await _renderPattyWastageView(sprName, viewOpts);
 	const d = new frappe.ui.Dialog({
-		title: __("Running Patty Wasteage") + ` · ${sprRow.order_code || ""}`,
+		title: __("Running Patty Wastage") + ` · ${sprRow.order_code || ""}`,
 		size: "extra-large",
 		fields: [{ fieldname: "grid_html", fieldtype: "HTML", options: initial.content }],
-		primary_action_label: __("Refresh"),
-		primary_action() {
+		primary_action_label: __("Save"),
+		async primary_action() {
+			const updates = _collectPattyEdits(d.$wrapper);
+			if (!updates.length) {
+				frappe.msgprint(__("No editable Running Patty rows to save."));
+				return;
+			}
+			d.get_primary_btn().prop("disabled", true);
+			try {
+				await frappe.call({
+					method:
+						"production_entry.production_planning.unified_production_entry_api.save_gsm_patty_manual_wastage",
+					args: { spr_name: sprName, rows: updates },
+				});
+				frappe.show_alert({ message: __("Running Patty saved"), indicator: "green" });
+				const next = await _renderPattyWastageView(sprName, viewOpts);
+				await paint(next);
+			} catch (e) {
+				frappe.msgprint(e.message || __("Failed to save Running Patty"));
+			} finally {
+				d.get_primary_btn().prop("disabled", false);
+			}
+		},
+		secondary_action_label: __("Refresh"),
+		secondary_action() {
 			d.hide();
 			_openRunningPattyWastage(sprName, sprRow, opts);
 		},
@@ -1195,25 +1338,169 @@ async function _openRunningPattyWastage(sprName, sprRow, opts = {}) {
 
 	const paint = async (view) => {
 		d.fields_dict.grid_html.$wrapper.html(view.content);
-		_bindWastagePrint(
-			d.$wrapper,
-			sprName,
-			view.table.resolved_fieldname || "custom_running_patty_wastage",
-			view.rows
-		);
-		_bindRecycleToNext(d.$wrapper, sprName, view.rows, async () => {
-			const next = await _renderPattyWastageView(sprName, viewOpts);
-			await paint(next);
-		});
 	};
 	await paint(initial);
-	_bindGwmLiveRefresh(d, async () => {
-		if (d.$wrapper.find(".gwm-recycle-next-cb:disabled").length) {
-			return;
-		}
-		const view = await _renderPattyWastageView(sprName, viewOpts);
-		await paint(view);
+}
+
+function _rollWasteExistingHtml(wasteRows, rollWasteCols) {
+	return `<div class="gwm-roll-waste-existing">
+	<div class="gwm-card" style="margin-top:12px;">
+		<div class="gwm-section-title">${__("Already Marked Roll Waste")}</div>
+		${_dataCardsHtml(wasteRows, { kind: "roll", showPrint: true })}
+	</div>
+	<div class="gwm-card" style="margin-top:12px;">
+		<div class="gwm-section-title" style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+			<span>${__("Roll Waste Table")}</span>
+			<button type="button" class="btn btn-sm btn-primary gwm-btn-add-roll-waste">${__("Add Row")}</button>
+		</div>
+		${_deskTableHtml(rollWasteCols, wasteRows, { showPrint: true })}
+	</div>
+	</div>`;
+}
+
+function _openManualRollWasteDialog(sprName, sprRow, opts, parentDialog) {
+	const d = new frappe.ui.Dialog({
+		title: __("Add Roll Waste") + (sprRow && sprRow.order_code ? ` · ${sprRow.order_code}` : ""),
+		fields: [
+			{ fieldname: "quality", fieldtype: "Link", label: __("Quality"), options: "Quality Master", reqd: 1 },
+			{ fieldname: "color", fieldtype: "Link", label: __("Colour"), options: "Colour Master", reqd: 1 },
+			{ fieldtype: "Column Break" },
+			{ fieldname: "gsm", fieldtype: "Int", label: __("GSM"), reqd: 1 },
+			{ fieldname: "width_inch", fieldtype: "Float", label: __("Width (Inch)"), reqd: 1 },
+			{ fieldtype: "Section Break" },
+			{ fieldname: "meter_per_roll", fieldtype: "Float", label: __("Meter / Roll") },
+			{ fieldname: "no_of_shafts", fieldtype: "Int", label: __("No of Shafts"), default: 1 },
+			{ fieldtype: "Column Break" },
+			{ fieldname: "wastage", fieldtype: "Float", label: __("Wastage (Kg)"), reqd: 1 },
+			{
+				fieldtype: "HTML",
+				fieldname: "batch_note",
+				options:
+					'<p class="text-muted" style="margin:8px 0 0;">' +
+					__("Batch number is created as a roll-waste batch (series R). Patty wastage keeps series W.") +
+					"</p>",
+			},
+		],
+		primary_action_label: __("Add"),
+		async primary_action(values) {
+			d.get_primary_btn().prop("disabled", true);
+			try {
+				const r = await frappe.call({
+					method:
+						"production_entry.production_planning.unified_production_entry_api.add_gsm_manual_roll_waste",
+					args: {
+						spr_name: sprName,
+						quality: values.quality,
+						color: values.color,
+						gsm: values.gsm,
+						width_inch: values.width_inch,
+						meter_per_roll: values.meter_per_roll,
+						no_of_shafts: values.no_of_shafts,
+						wastage: values.wastage,
+					},
+				});
+				const wasteBatch = (r && r.message && r.message.batch_no) || "";
+				frappe.show_alert({
+					message: wasteBatch
+						? __("Roll waste added · {0}", [wasteBatch])
+						: __("Roll waste added"),
+					indicator: "green",
+				});
+				d.hide();
+				if (parentDialog) {
+					parentDialog.hide();
+				}
+				_openRollWastage(sprName, sprRow, opts);
+			} catch (e) {
+				frappe.msgprint(e.message || __("Failed to add roll waste"));
+			} finally {
+				d.get_primary_btn().prop("disabled", false);
+			}
+		},
 	});
+	d.show();
+}
+
+async function _openMachineWastageDialog(opts = {}) {
+	const unit = String(opts.headerUnit || opts.unit || "").trim();
+	const runDate = opts.runDate || opts.run_date || "";
+	const shift = String(opts.shift || "").trim();
+	if (!unit || !runDate || !shift) {
+		frappe.msgprint(__("Open a shift with unit, date, and shift before Other Wastage."));
+		return;
+	}
+	let current = {};
+	try {
+		const r = await frappe.call({
+			method: "production_entry.production_planning.machine_wastages_api.get_machine_wastages",
+			args: { run_date: runDate, shift, unit },
+		});
+		current = r.message || {};
+	} catch (e) {
+		frappe.msgprint(e.message || __("Could not load Other Wastage"));
+		return;
+	}
+	const mwBox = (key, label, code, extraStyle) => {
+		const n = Number(current[key] || 0);
+		const shown = Number.isFinite(n) ? n.toFixed(3) : "0.000";
+		return `<label class="gwm-mw-field" style="display:flex;flex-direction:column;gap:4px;margin:0;min-width:0;${extraStyle || ""}">
+			<span style="font-size:13px;font-weight:600;color:#1e293b;line-height:1.2;">${label}</span>
+			<span style="font-size:11px;font-weight:500;color:#64748b;line-height:1.2;">${code}</span>
+			<input type="number" step="0.001" min="0" class="form-control gwm-mw-input" data-mw="${key}" value="${shown}" style="width:100%;height:32px;text-align:right;" />
+		</label>`;
+	};
+	const d = new frappe.ui.Dialog({
+		title: __("Other Wastage") + ` · ${unit} · ${runDate} · ${shift}`,
+		size: "large",
+		fields: [
+			{
+				fieldtype: "HTML",
+				fieldname: "intro",
+				options: `<p style="margin:0 0 14px;color:#64748b;font-size:13px;">${__(
+					"Saved on Machine Wastages for this unit, date, and shift."
+				)}</p>
+				<div style="display:grid;grid-template-columns:1fr 1fr;gap:16px 28px;align-items:start;">
+					${mwBox("spinning", __("Spinning"), "WASTE - 001")}
+					${mwBox("calender", __("Calender"), "WASTE - 002")}
+					${mwBox("lumps", __("Lumps"), "WASTE - 004")}
+					${mwBox("mixing", __("Mixing"), "WASTE - 005")}
+				</div>`,
+			},
+		],
+		primary_action_label: __("Save"),
+		async primary_action() {
+			const values = {};
+			d.$wrapper.find(".gwm-mw-input").each(function () {
+				values[String($(this).attr("data-mw") || "")] = $(this).val();
+			});
+			d.get_primary_btn().prop("disabled", true);
+			try {
+				const r = await frappe.call({
+					method: "production_entry.production_planning.machine_wastages_api.save_machine_wastages",
+					args: {
+						run_date: runDate,
+						shift,
+						unit,
+						spinning: values.spinning,
+						calender: values.calender,
+						lumps: values.lumps,
+						mixing: values.mixing,
+					},
+				});
+				const saved = (r && r.message && r.message.name) || "";
+				frappe.show_alert({
+					message: saved ? __("Other Wastage saved · {0}", [saved]) : __("Other Wastage saved"),
+					indicator: "green",
+				});
+				d.hide();
+			} catch (e) {
+				frappe.msgprint(e.message || __("Could not save Other Wastage"));
+			} finally {
+				d.get_primary_btn().prop("disabled", false);
+			}
+		},
+	});
+	d.show();
 }
 
 async function _openRollWastage(sprName, sprRow, opts) {
@@ -1250,24 +1537,21 @@ async function _openRollWastage(sprName, sprRow, opts) {
 		: `<div class="gwm-card"><div class="gwm-empty">${__(
 				"No active saved roll lines available to mark as waste."
 		  )}</div></div>`;
-	const existingWasteHtml = `<div class="gwm-roll-waste-existing">
-	<div class="gwm-card" style="margin-top:12px;">
-		<div class="gwm-section-title">${__("Already Marked Roll Waste")}</div>
-		${_dataCardsHtml(wasteRows, { kind: "roll", showPrint: true })}
-	</div>
-	<div class="gwm-card" style="margin-top:12px;">
-		<div class="gwm-section-title">${__("Roll Waste Table")}</div>
-		${_deskTableHtml(rollWasteCols, wasteRows, { showPrint: true })}
-	</div>
-	</div>`;
+	const existingWasteHtml = _rollWasteExistingHtml(wasteRows, rollWasteCols);
 	const lamMode = !!opts.laminationMode;
-	const slittingWaste = String(opts.wasteProfile || opts.waste_profile || "").toLowerCase() === "slitting";
+	const hidePatty = !!opts.hidePattyWastage || lamMode;
+	const wasteProfile = _normalizeWasteProfile(opts.wasteProfile || opts.waste_profile || "");
+	const fabricOnlyWaste = _isFabricOnlyWasteProfile(wasteProfile);
 	const rollHtml = `<div class="gwm-shell"><p style="margin:0 0 12px;color:#64748b;font-size:13px">${__(
 		lamMode
-			? slittingWaste
-				? "Roll waste saves to SPR. Other Waste is WASTE - 012 only (unit/date/shaft) — not on SPR. Running Patty and Recycle are hidden for slitting."
-				: "Roll waste saves to SPR. Other Waste saves as Lamination Other Wastage (unit/date/shaft) — not on SPR. Running Patty / Recycle are hidden for lamination."
-			: "Roll waste saves to SPR immediately. Recycle uses saved patty / roll waste rows."
+			? fabricOnlyWaste
+				? wasteProfile === "flexo"
+					? "Roll waste saves to SPR. Other Waste is WASTE - 006 (Input Fabric Waste) only (unit/date/shaft) — not on SPR. Running Patty / Recycle are hidden for flexo."
+					: "Roll waste saves to SPR. Other Waste is WASTE - 006 only (unit/date/shaft) — not on SPR. Running Patty and Recycle are hidden for slitting."
+				: "Roll waste saves to SPR. Other Waste saves as Lamination Other Wastage (003/006/007/008/009, unit/date/shaft) — not on SPR. Running Patty / Recycle are hidden for lamination."
+			: hidePatty
+				? "Roll waste saves to SPR. Other Wastage is available below. Running Patty is hidden for this board."
+				: "Roll waste saves to SPR immediately. Recycle uses saved patty / roll waste rows."
 	)}</p>
 	${
 		lamMode
@@ -1340,8 +1624,8 @@ async function _openRollWastage(sprName, sprRow, opts) {
 			}
 		},
 	};
-	// Fabric GSM: allow jump to Running Patty. Lamination: no patty wastage.
-	if (!lamMode) {
+	// Fabric GSM only: jump to Running Patty. Rewinding / slitting / lamination: no patty.
+	if (!hidePatty) {
 		dialogOpts.secondary_action_label = __("View Patty Wastage");
 		dialogOpts.secondary_action = () => {
 			d.hide();
@@ -1351,8 +1635,25 @@ async function _openRollWastage(sprName, sprRow, opts) {
 
 	const d = new frappe.ui.Dialog(dialogOpts);
 	d.show();
+	if (!lamMode) {
+		const $other = $(
+			`<button type="button" class="btn btn-default btn-sm gwm-btn-machine-waste" style="margin-right:8px;">${__(
+				"Other Wastage"
+			)}</button>`
+		);
+		const $secondary = d.get_secondary_btn();
+		if ($secondary && $secondary.length) {
+			$secondary.before($other);
+		} else {
+			d.get_primary_btn().before($other);
+		}
+		$other.on("click", () => _openMachineWastageDialog(opts));
+	}
 	_wireSelectAll(d.$wrapper, ".gwm-roll-cb", ".gwm-roll-all");
 	_bindWastagePrint(d.$wrapper, sprName, wasteTable.resolved_fieldname || "custom_roll_waste", wasteRows);
+	d.$wrapper.on("click", ".gwm-btn-add-roll-waste", () => {
+		_openManualRollWasteDialog(sprName, sprRow, opts, d);
+	});
 	if (lamMode) {
 		d.$wrapper.on("click", ".gwm-btn-other-waste", () => {
 			d.hide();
@@ -1364,14 +1665,7 @@ async function _openRollWastage(sprName, sprRow, opts) {
 		const wasteTableLive = _rollWasteTable(ctxLive);
 		const wasteRowsLive = _uniqueRollWasteRows(wasteTableLive.rows || []);
 		const rollWasteColsLive = _apiColsToDesk(wasteTableLive.columns, DESK_ROLL_WASTE_COLS);
-		const html = `<div class="gwm-card" style="margin-top:12px;">
-			<div class="gwm-section-title">${__("Already Marked Roll Waste")}</div>
-			${_dataCardsHtml(wasteRowsLive, { kind: "roll", showPrint: true })}
-		</div>
-		<div class="gwm-card" style="margin-top:12px;">
-			<div class="gwm-section-title">${__("Roll Waste Table")}</div>
-			${_deskTableHtml(rollWasteColsLive, wasteRowsLive, { showPrint: true })}
-		</div>`;
+		const html = _rollWasteExistingHtml(wasteRowsLive, rollWasteColsLive);
 		dialog.$wrapper.find(".gwm-roll-waste-existing").html(html);
 		_bindWastagePrint(
 			dialog.$wrapper,

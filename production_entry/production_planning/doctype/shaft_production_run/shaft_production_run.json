@@ -7,6 +7,7 @@
  "field_order": [
   "section_break_1",
   "naming_series",
+  "amended_from",
   "run_date",
   "is_mix_roll",
   "custom_is_lamination",
@@ -28,6 +29,8 @@
   "column_break_2",
   "status",
   "custom_order_code",
+  "custom_design_code",
+  "custom_design_name",
   "column_break_7",
   "total_produced_weight",
   "custom_total_achieved_meter",
@@ -49,6 +52,8 @@
   "bundle_stickers",
   "section_fabric_batches",
   "fabric_batch_picks",
+  "section_bopp_batches",
+  "bopp_batch_picks",
   "section_manufacturing",
   "manufacturing_entries"
  ],
@@ -63,6 +68,15 @@
    "fieldtype": "Select",
    "label": "Naming Series",
    "options": "SPR-.YYYY.-.#####"
+  },
+  {
+   "fieldname": "amended_from",
+   "fieldtype": "Link",
+   "label": "Amended From",
+   "no_copy": 1,
+   "options": "Shaft Production Run",
+   "print_hide": 1,
+   "read_only": 1
   },
   {
    "fieldname": "run_date",
@@ -128,7 +142,8 @@
    "fieldtype": "Link",
    "label": "Customer",
    "options": "Customer",
-   "in_list_view": 1
+   "in_list_view": 1,
+   "in_standard_filter": 1
   },
   {
    "fieldname": "custom_total_planned_qty",
@@ -155,8 +170,10 @@
   {
    "fieldname": "custom_unit",
    "fieldtype": "Link",
-   "label": "Unit",
-   "options": "Workstation"
+   "label": "Allocated Unit",
+   "options": "Workstation",
+   "read_only": 0,
+   "in_standard_filter": 1
   },
   {
    "fieldname": "shift",
@@ -180,7 +197,18 @@
   {
    "fieldname": "custom_order_code",
    "fieldtype": "Small Text",
-   "label": "Order Code"
+   "label": "Order Code",
+   "in_standard_filter": 1
+  },
+  {
+   "fieldname": "custom_design_code",
+   "fieldtype": "Data",
+   "label": "Design Code"
+  },
+  {
+   "fieldname": "custom_design_name",
+   "fieldtype": "Data",
+   "label": "Design Name"
   },
   {
    "fieldname": "column_break_7",
@@ -308,7 +336,19 @@
    "fieldtype": "Table",
    "label": "Manual fabric batches",
    "options": "SPR Fabric Batch Pick",
-   "description": "For Work Orders on FG items in processes 102–109 (incl. 108 slitting), 104/107 lamination, 251–255 sheet cutting (incl. 254), pick 100-process fabric batches before Submit. Use the \"Select fabric batches\" button."
+   "description": "Fabric (100*) input rolls only. Use Select RM batches / Select fabric batches. BOPP film inputs go in the table below."
+  },
+  {
+   "fieldname": "section_bopp_batches",
+   "fieldtype": "Section Break",
+   "label": "BOPP input rolls"
+  },
+  {
+   "fieldname": "bopp_batch_picks",
+   "fieldtype": "Table",
+   "label": "Manual BOPP input rolls",
+   "options": "SPR Fabric Batch Pick",
+   "description": "For process 107 BOPP lamination — pick BOPP / film input batches here (not fabric). Use the Select BOPP input rolls button."
   },
   {
    "fieldname": "section_manufacturing",

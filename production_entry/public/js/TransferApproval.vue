@@ -162,7 +162,14 @@
 import { computed, nextTick, onMounted, ref, watch } from "vue";
 
 const API = "production_entry.production_planning.transfer_logistics";
-const APPROVER_ROLES = ["System Manager", "Manufacturing Manager", "Administrator"];
+const APPROVER_ROLES = [
+  "System Manager",
+  "Manufacturing Manager",
+  "Administrator",
+  "Co-ordinator",
+  "Coordinator",
+  "Despatch/Transfer Approver",
+];
 
 const loading = ref(false);
 const busy = ref(false);

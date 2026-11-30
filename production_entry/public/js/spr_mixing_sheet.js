@@ -125,15 +125,23 @@ function default_mixing_type(unit) {
 	return "Full Mixing";
 }
 
+function usesFlexoButanol(custom_unit) {
+	// Flexo printing lines: Ink + Butanol only (not full BOPP solvent suite).
+	return PRINTING_MACHINES.includes(custom_unit) && !SOLVENT_MACHINES.includes(custom_unit);
+}
+
 function make_empty_row(custom_unit) {
 	const is_printing = PRINTING_MACHINES.includes(custom_unit);
 	const uses_solvent = SOLVENT_MACHINES.includes(custom_unit);
+	const uses_flexo_butanol = usesFlexoButanol(custom_unit);
 	if (is_printing) {
 		const row = { ink_qty: 0, consumed: false, consumed_by: null, consumed_at: null };
+		if (uses_solvent || uses_flexo_butanol) {
+			row.iso_qty = 0;
+		}
 		if (uses_solvent) {
 			row.ea_qty = 0;
 			row.tol_qty = 0;
-			row.iso_qty = 0;
 		}
 		return row;
 	}
@@ -415,12 +423,23 @@ function show_dialog(ctx, existing, frm) {
 			{ fieldtype: "Column Break" },
 			{
 				fieldname: "ink_item",
-				label: __("BOPP Ink"),
+				label: __("Ink"),
 				fieldtype: "Link",
 				options: "Item",
 				get_query: () => ({ filters: { item_code: ["like", "INK -%"] } }),
 			}
 		);
+		if (usesFlexoButanol(custom_unit)) {
+			fields.push(
+				{ fieldtype: "Column Break" },
+				{
+					fieldname: "iso_butanol_item",
+					label: __("Butanol"),
+					fieldtype: "Link",
+					options: "Item",
+				}
+			);
+		}
 		if (uses_solvent) {
 			fields.push(
 				{ fieldtype: "Column Break" },
@@ -517,10 +536,12 @@ function show_dialog(ctx, existing, frm) {
 	const m0 = state.sets[0]?.materials || {};
 	if (is_printing) {
 		d.set_value("ink_item", m0.Ink || "");
+		if (uses_solvent || usesFlexoButanol(custom_unit)) {
+			d.set_value("iso_butanol_item", m0.IsoButanol || "");
+		}
 		if (uses_solvent) {
 			d.set_value("ethyl_acetate_item", m0.EthylAcetate || "");
 			d.set_value("toluene_item", m0.Toluene || "");
-			d.set_value("iso_butanol_item", m0.IsoButanol || "");
 		}
 	} else {
 		d.set_value("pp_item", m0.PP || "");
@@ -689,6 +710,13 @@ function save_raw_materials(d, ctx, state, frm) {
 			return;
 		}
 		selected = { Ink: v.ink_item };
+		if (usesFlexoButanol(custom_unit)) {
+			if (!v.iso_butanol_item) {
+				frappe.msgprint(__("Please select Ink and Butanol before saving."));
+				return;
+			}
+			selected.IsoButanol = v.iso_butanol_item;
+		}
 		if (uses_solvent) {
 			if (!v.ethyl_acetate_item || !v.toluene_item) {
 				frappe.msgprint(__("Please select Ethyl Acetate and Toluene. Iso Butanol is optional."));
@@ -727,9 +755,13 @@ function save_raw_materials(d, ctx, state, frm) {
 		state.sets[index].rows = [];
 		build_rows(state.sets[index], custom_unit);
 
+		const uses_flexo_butanol = usesFlexoButanol(custom_unit);
 		const fetches = is_printing
 			? [
 					frappe.db.get_value("Item", selected.Ink, "item_name"),
+					uses_flexo_butanol && selected.IsoButanol
+						? frappe.db.get_value("Item", selected.IsoButanol, "item_name")
+						: null,
 					uses_solvent ? frappe.db.get_value("Item", selected.EthylAcetate, "item_name") : null,
 					uses_solvent ? frappe.db.get_value("Item", selected.Toluene, "item_name") : null,
 					uses_solvent && selected.IsoButanol
@@ -747,8 +779,13 @@ function save_raw_materials(d, ctx, state, frm) {
 		Promise.all(fetches).then((results) => {
 			if (is_printing) {
 				state.sets[index].item_names = { Ink: results[0]?.message?.item_name || selected.Ink };
+				let ri = 1;
+				if (uses_flexo_butanol && selected.IsoButanol) {
+					state.sets[index].item_names.IsoButanol =
+						results[ri]?.message?.item_name || selected.IsoButanol;
+					ri += 1;
+				}
 				if (uses_solvent) {
-					let ri = 1;
 					state.sets[index].item_names.EthylAcetate =
 						results[ri]?.message?.item_name || selected.EthylAcetate;
 					ri += 1;
@@ -907,6 +944,7 @@ function render_set_html(set, si, ctx, state, readOnly) {
 	const custom_unit = ctx.custom_unit;
 	const is_printing = PRINTING_MACHINES.includes(custom_unit);
 	const uses_solvent = SOLVENT_MACHINES.includes(custom_unit);
+	const uses_flexo_butanol = usesFlexoButanol(custom_unit);
 	const m = set.materials || {};
 	const names = set.item_names || {};
 	const label = mixing_set_label(si);
@@ -945,10 +983,14 @@ function render_set_html(set, si, ctx, state, readOnly) {
 				<td><input class="form-control form-control-sm row-qty" data-set="${si}" data-row="${ri}" data-field="tol_qty" value="${row.tol_qty || 0}" style="width:70px;text-align:center" ${dis}></td>
 				<td><input class="form-control form-control-sm row-qty" data-set="${si}" data-row="${ri}" data-field="iso_qty" value="${row.iso_qty || 0}" style="width:70px;text-align:center" ${dis}></td>`
 				: "";
+			const flexo_butanol_col =
+				uses_flexo_butanol && has_material(m, "IsoButanol")
+					? `<td><input class="form-control form-control-sm row-qty" data-set="${si}" data-row="${ri}" data-field="iso_qty" value="${row.iso_qty || 0}" style="width:70px;text-align:center" ${dis}></td>`
+					: "";
 			rows_html += `<tr style="${row.consumed ? "background:#f0fff0" : ""}">
 				<td style="text-align:center;width:40px">${ri + 1}</td>
 				<td><input class="form-control form-control-sm row-qty" data-set="${si}" data-row="${ri}" data-field="ink_qty" value="${row.ink_qty || 0}" style="width:70px;text-align:center" ${dis}></td>
-				${extras_cols}${solvent_cols}
+				${flexo_butanol_col}${extras_cols}${solvent_cols}
 				<td style="text-align:center">${status_badge}</td>
 			</tr>`;
 		} else {
@@ -988,9 +1030,14 @@ function render_set_html(set, si, ctx, state, readOnly) {
 			   <th>${names.Toluene || m.Toluene || __("Toluene")} (kg)</th>
 			   <th>${names.IsoButanol || m.IsoButanol || __("Iso Butanol")} (kg)</th>`
 			: "";
+		const flexo_butanol_header =
+			uses_flexo_butanol && has_material(m, "IsoButanol")
+				? `<th>${names.IsoButanol || m.IsoButanol || __("Butanol")} (kg)</th>`
+				: "";
 		table = `<table class="table table-bordered table-sm" style="margin-top:8px;font-size:13px">
 			<thead><tr>
-				<th>#</th><th>${names.Ink || m.Ink || __("BOPP Ink")} (kg)</th>
+				<th>#</th><th>${names.Ink || m.Ink || __("Ink")} (kg)</th>
+				${flexo_butanol_header}
 				${(set.extras || []).map((ex) => `<th>${ex.item_name} (kg)</th>`).join("")}
 				${solvent_headers}<th>${__("Status")}</th>
 			</tr></thead><tbody>${rows_html}</tbody></table>`;
@@ -1183,6 +1230,7 @@ function print_mixing_sheet(state, ctx) {
 	const custom_unit = ctx.custom_unit;
 	const is_printing = PRINTING_MACHINES.includes(custom_unit);
 	const uses_solvent = SOLVENT_MACHINES.includes(custom_unit);
+	const uses_flexo_butanol = usesFlexoButanol(custom_unit);
 	const title =
 		ctx.title_label ||
 		ctx.order_code ||
@@ -1196,10 +1244,15 @@ function print_mixing_sheet(state, ctx) {
 					.map((ex) => `<td style="text-align:center">${(r.extras && r.extras[ex.item_code]) || 0}</td>`)
 					.join("");
 				if (is_printing) {
+					const m = set.materials || {};
 					const solvent_cols = uses_solvent
 						? `<td>${r.ea_qty || 0}</td><td>${r.tol_qty || 0}</td><td>${r.iso_qty || 0}</td>`
 						: "";
-					return `<tr><td>${i + 1}</td><td>${r.ink_qty || 0}</td>${extras_cols}${solvent_cols}
+					const flexo_butanol_col =
+						uses_flexo_butanol && has_material(m, "IsoButanol")
+							? `<td>${r.iso_qty || 0}</td>`
+							: "";
+					return `<tr><td>${i + 1}</td><td>${r.ink_qty || 0}</td>${flexo_butanol_col}${extras_cols}${solvent_cols}
 						<td>${r.consumed ? "✅ " + (r.consumed_at || "").slice(11, 16) : ""}</td><td style="height:28px"></td></tr>`;
 				}
 				const m = set.materials || {};
@@ -1236,9 +1289,17 @@ function print_mixing_sheet(state, ctx) {
 				const solvent_headers = uses_solvent
 					? "<th>Ethyl Acetate (kg)</th><th>Toluene (kg)</th><th>Iso Butanol (kg)</th>"
 					: "";
-				return `<h3>Raw Material Set ${si + 1}</h3><p>BOPP Ink: <b>${m.Ink || "-"}</b></p>
+				const flexo_butanol_header =
+					uses_flexo_butanol && has_material(m, "IsoButanol")
+						? "<th>Butanol (kg)</th>"
+						: "";
+				const butanol_summary =
+					uses_flexo_butanol && m.IsoButanol
+						? ` | Butanol: <b>${m.IsoButanol}</b>`
+						: "";
+				return `<h3>Raw Material Set ${si + 1}</h3><p>Ink: <b>${m.Ink || "-"}</b>${butanol_summary}</p>
 					<table border="1" cellpadding="6" style="width:100%;font-size:12px;border-collapse:collapse;text-align:center">
-					<thead><tr><th>#</th><th>BOPP Ink (kg)</th>${extras_headers}${solvent_headers}<th>Time</th><th>Signature</th></tr></thead>
+					<thead><tr><th>#</th><th>Ink (kg)</th>${flexo_butanol_header}${extras_headers}${solvent_headers}<th>Time</th><th>Signature</th></tr></thead>
 					<tbody>${rows_html(set)}</tbody></table>`;
 			}
 			const names = set.item_names || {};

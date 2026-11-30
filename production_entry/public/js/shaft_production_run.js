@@ -9,6 +9,35 @@ function spr_round_net_weight_kg(v) {
 	return Math.round(flt(v) * 100) / 100;
 }
 
+/** Insert Core kg: (inch/63)*base*2 or (mm/1600)*base*2 — does not change main core formula. */
+function spr_calc_insert_core_weight_kg(row) {
+	if (!row || !cint(row.custom_insert_core)) {
+		return 0;
+	}
+	const base = flt(row.custom_insert_core_base_weight_kgs);
+	if (!(base > 0)) {
+		return 0;
+	}
+	const label = String(row.custom_insert_core_width_mm || '');
+	let inch = 0;
+	let mm = 0;
+	const mInch = label.match(/(\d+(?:\.\d+)?)\s*["”]/);
+	if (mInch) {
+		inch = flt(mInch[1]);
+	}
+	const mMm = label.match(/(\d+(?:\.\d+)?)\s*MM\b/i);
+	if (mMm) {
+		mm = flt(mMm[1]);
+	}
+	let raw = 0;
+	if (inch > 0) {
+		raw = (inch / 63) * base;
+	} else if (mm > 0) {
+		raw = (mm / 1600) * base;
+	}
+	return raw > 0 ? raw * 2 : 0;
+}
+
 /** Child tables on SPR that must keep header/body columns aligned after show/hide or save. */
 const SPR_SPR_CHILD_TABLE_FIELDS = ['items', 'shaft_jobs', 'bundle_calculation'];
 
@@ -117,6 +146,10 @@ function spr_build_fabric100_roll_items_show_list(frm) {
 		'planned_qty',
 		'uom',
 		'custom_core_width_mm',
+		'custom_insert_core',
+		'custom_insert_core_width_mm',
+		'custom_insert_core_type',
+		'custom_insert_core_base_weight_kgs',
 		'custom_polybag_kgs',
 		'save_row',
 		'custom_production_label',
@@ -157,6 +190,10 @@ function spr_build_roll_items_show_list(frm, opts) {
 		'planned_qty',
 		'uom',
 		'custom_core_width_mm',
+		'custom_insert_core',
+		'custom_insert_core_width_mm',
+		'custom_insert_core_type',
+		'custom_insert_core_base_weight_kgs',
 		'save_row',
 		'custom_production_label',
 		'custom_qc_approval_label',
@@ -4432,19 +4469,64 @@ function spr_show_tolerance_override_dialog(frm, violations, opts) {
 	d.show();
 }
 
-function spr_open_fabric_batch_pick_dialog(frm) {
+
+function spr_rm_input_kind_from_code(item_code, process_code) {
+	const ic = String(item_code || '').toUpperCase();
+	const pc = String(process_code || '').trim();
+	// Printed BOPP film (PB-*) and explicit BOPP/FILM codes → BOPP table.
+	if (ic.indexOf('PB-') === 0 || ic.indexOf('BOPP') >= 0 || ic.indexOf('FILM') >= 0) {
+		return 'bopp';
+	}
+	if (pc.indexOf('100') === 0 || ic.indexOf('100') === 0 || ic.indexOf(' FABRIC') >= 0) {
+		return 'fabric';
+	}
+	if (pc && pc.indexOf('100') !== 0) {
+		return 'bopp';
+	}
+	return 'fabric';
+}
+
+function spr_filter_batch_ctx_by_kind(ctx, kind) {
+	const want = String(kind || 'fabric').toLowerCase();
+	const out = Object.assign({}, ctx || {});
+	out.input_kind = want;
+	out.lines = (ctx.lines || [])
+		.map(function (ln) {
+			const rms = (ln.raw_materials || []).filter(function (rm) {
+				return spr_rm_input_kind_from_code(rm.item_code, rm.process_code) === want;
+			});
+			if (!rms.length) {
+				return null;
+			}
+			return Object.assign({}, ln, { raw_materials: rms });
+		})
+		.filter(Boolean);
+	out.current_picks = (ctx.current_picks || []).filter(function (p) {
+		const k = String(p.input_kind || '').toLowerCase();
+		if (k) {
+			return k === want;
+		}
+		return spr_rm_input_kind_from_code(p.item_code, p.process_code) === want;
+	});
+	out.needs_picks = out.lines.length > 0;
+	return out;
+}
+
+function spr_open_fabric_batch_pick_dialog(frm, input_kind) {
+	const kind = String(input_kind || 'fabric').toLowerCase() === 'bopp' ? 'bopp' : 'fabric';
 	if (!frm || frm.is_new()) {
-		frappe.msgprint(__('Save the SPR first, then select fabric batches.'));
+		frappe.msgprint(__('Save the SPR first, then select {0} batches.', [kind]));
 		return;
 	}
 	if (cint(frm.doc.docstatus) !== 0) {
-		frappe.msgprint(__('This SPR is submitted. Fabric batch picks cannot be changed.'));
+		frappe.msgprint(__('This SPR is submitted. Batch picks cannot be changed.'));
 		return;
 	}
-	if (!frappe.meta.get_docfield('Shaft Production Run', 'fabric_batch_picks')) {
+	const field = kind === 'bopp' ? 'bopp_batch_picks' : 'fabric_batch_picks';
+	if (!frappe.meta.get_docfield('Shaft Production Run', field)) {
 		frappe.msgprint(
 			__(
-				'Fabric batch fields are not installed yet. Run bench migrate on the server (SPR Fabric Batch Pick + Manual fabric batches).'
+				'Batch fields are not installed yet. Run bench migrate (Manual fabric / BOPP input rolls).'
 			)
 		);
 		return;
@@ -4456,20 +4538,24 @@ function spr_open_fabric_batch_pick_dialog(frm) {
 		args: { spr_name: frm.doc.name },
 		callback: function (r) {
 			frappe.dom.unfreeze();
-			const ctx = r.message || {};
+			const raw = r.message || {};
+			const ctx = spr_filter_batch_ctx_by_kind(raw, kind);
 			if (!ctx.needs_picks) {
+				if (kind === 'bopp') {
+					frappe.msgprint(
+						__(
+							'No BOPP / film input rolls are required on this SPR (or no batch-tracked BOPP RM on the Work Order BOM).'
+						)
+					);
+					return;
+				}
 				const bagHint = cint(ctx.is_bag_spr)
 					? __(' Bag FG was recognized, but no batch-tracked BOM raw materials were found on linked Work Order(s). Check BOM / Item has_batch_no on fabric (100*) or slitting (103*) lines.')
 					: __(' No bag / fabric Work Order with batch-tracked BOM items was recognized. Ensure Is Bag is checked, roll lines are saved with Work Order, and FG item code is a bag process (221, 224, 211–217, 200–203).');
-				frappe.msgprint(
-					__(
-						'No RM batch selection is required for this SPR.{0}',
-						[bagHint]
-					)
-				);
+				frappe.msgprint(__('No RM batch selection is required for this SPR.{0}', [bagHint]));
 				return;
 			}
-			spr_show_fabric_batch_pick_dialog(frm, ctx);
+			spr_show_fabric_batch_pick_dialog(frm, ctx, kind);
 		},
 		error: function () {
 			frappe.dom.unfreeze();
@@ -4477,7 +4563,12 @@ function spr_open_fabric_batch_pick_dialog(frm) {
 	});
 }
 
-function spr_show_fabric_batch_pick_dialog(frm, ctx) {
+function spr_show_fabric_batch_pick_dialog(frm, ctx, input_kind) {
+	const kind = String(input_kind || ctx.input_kind || 'fabric').toLowerCase() === 'bopp' ? 'bopp' : 'fabric';
+	const saveMethod =
+		kind === 'bopp'
+			? 'production_entry.production_planning.doctype.shaft_production_run.shaft_production_run.spr_save_bopp_batch_picks'
+			: 'production_entry.production_planning.doctype.shaft_production_run.shaft_production_run.spr_save_fabric_batch_picks';
 	const picksByKey = {};
 	(ctx.current_picks || []).forEach(function (p) {
 		const k = (p.work_order || '') + '|' + (p.item_code || '') + '|' + (p.batch_no || '');
@@ -4611,7 +4702,10 @@ function spr_show_fabric_batch_pick_dialog(frm, ctx) {
 	bodyHtml += '</div>';
 
 	const d = new frappe.ui.Dialog({
-		title: __('Select RM batches for WO consumption'),
+		title:
+		kind === 'bopp'
+			? __('Select BOPP input rolls for WO consumption')
+			: __('Select fabric RM batches for WO consumption'),
 		fields: [{ fieldtype: 'HTML', fieldname: 'spr_batch_html' }],
 		size: 'extra-large',
 		primary_action_label: __('Save picks'),
@@ -4650,8 +4744,7 @@ function spr_show_fabric_batch_pick_dialog(frm, ctx) {
 				return;
 			}
 			frappe.call({
-				method:
-					'production_entry.production_planning.doctype.shaft_production_run.shaft_production_run.spr_save_fabric_batch_picks',
+				method: saveMethod,
 				args: { spr_name: frm.doc.name, picks_json: JSON.stringify(out) },
 				freeze: true,
 				freeze_message: __('Saving...'),
@@ -5053,7 +5146,18 @@ function spr_register_spr_page_buttons(frm) {
 			cint(frm.doc.docstatus) === 0
 		) {
 			frm.add_custom_button(__('Select RM batches'), function () {
-				spr_open_fabric_batch_pick_dialog(frm);
+				spr_open_fabric_batch_pick_dialog(frm, 'fabric');
+			});
+			frm.add_custom_button(__('Select fabric batches'), function () {
+				spr_open_fabric_batch_pick_dialog(frm, 'fabric');
+			});
+		}
+		if (
+			frappe.meta.get_docfield('Shaft Production Run', 'bopp_batch_picks') &&
+			cint(frm.doc.docstatus) === 0
+		) {
+			frm.add_custom_button(__('Select BOPP input rolls'), function () {
+				spr_open_fabric_batch_pick_dialog(frm, 'bopp');
 			});
 		}
 	});
@@ -5665,14 +5769,14 @@ function spr_open_manual_job_dialog(frm) {
 					const itemName = String(line.item_name || '').trim();
 					const label =
 						String(line.item_code || '') +
-						(itemName ? ' — ' + itemName.substring(0, 40) : '');
+						(itemName ? ' — ' + itemName : '');
 					html += '<tr>';
 					html +=
 						'<td style="text-align:center;"><input type="checkbox" class="spr-manual-inc" data-idx="' +
 						idx +
 						'" checked /></td>';
 					html +=
-						'<td style="max-width:360px;white-space:normal;word-break:break-word;">' +
+						'<td style="min-width:280px;max-width:480px;white-space:normal;word-break:break-word;line-height:1.35;">' +
 						frappe.utils.escape_html(label) +
 						'</td>';
 					html += '<td>' + frappe.utils.escape_html(line.order_code || '') + '</td>';
@@ -6066,7 +6170,12 @@ function spr_format_width_inch_label(w) {
 	if (fw <= 0) {
 		return '';
 	}
-	return Math.abs(fw - Math.round(fw)) < 0.001 ? String(Math.round(fw)) : fw.toFixed(1);
+	if (Math.abs(fw - Math.round(fw)) < 0.001) {
+		return String(Math.round(fw));
+	}
+	// Keep quarter-inch precision (2.25), do not collapse to 2.2.
+	const two = Math.round(fw * 100) / 100;
+	return String(two);
 }
 
 /** Force Frappe Dialog Select to show options (legacy helper — prefer spr_bundle_set_width_options). */
@@ -6327,14 +6436,16 @@ function spr_open_bundle_packaging_dialog(frm) {
 						'</th></tr></thead><tbody>';
 					uniqueSegs.forEach(function (s) {
 						const net = s.net_kg_per_shaft != null ? flt(s.net_kg_per_shaft).toFixed(2) : '—';
-						const ic = [s.item_code || '', (s.item_name || '').substring(0, 28)].join(' ').trim();
+						const code = String(s.item_code || '').trim();
+						const fullName = String(s.item_name || '').trim();
+						const ic = [code, fullName].filter(Boolean).join(' — ');
 						html +=
 							'<tr><td><strong>' +
 							flt(s.width_inch).toFixed(1) +
 							'"</strong></td><td>' +
 							net +
-							'</td><td>' +
-							frappe.utils.escape_html(ic) +
+							'</td><td style="min-width:220px;max-width:420px;white-space:normal;word-break:break-word;line-height:1.35;">' +
+							frappe.utils.escape_html(ic || '—') +
 							'</td></tr>';
 					});
 					html += '</tbody></table>';
@@ -6741,6 +6852,30 @@ let _sprLastPrintKey = "";
 let _sprLastPrintAt = 0;
 
 frappe.ui.form.on('Shaft Production Run Item', {
+	custom_insert_core: function (frm, cdt, cdn) {
+		const row = locals[cdt] && locals[cdt][cdn];
+		if (!row) {
+			return;
+		}
+		if (!cint(row.custom_insert_core)) {
+			frappe.model.set_value(cdt, cdn, 'custom_insert_core_width_mm', '');
+			frappe.model.set_value(cdt, cdn, 'custom_insert_core_type', '');
+			frappe.model.set_value(cdt, cdn, 'custom_insert_core_base_weight_kgs', 0);
+		}
+		if (frm.fields_dict && frm.fields_dict.items && frm.fields_dict.items.grid) {
+			frm.fields_dict.items.grid.refresh();
+		}
+		frm.script_manager.trigger('gross_weight', cdt, cdn);
+	},
+	custom_insert_core_width_mm: function (frm, cdt, cdn) {
+		frm.script_manager.trigger('gross_weight', cdt, cdn);
+	},
+	custom_insert_core_type: function (frm, cdt, cdn) {
+		frm.script_manager.trigger('gross_weight', cdt, cdn);
+	},
+	custom_insert_core_base_weight_kgs: function (frm, cdt, cdn) {
+		frm.script_manager.trigger('gross_weight', cdt, cdn);
+	},
 	custom_total_produced_sheets: function (frm) {
 		sprSyncBundleProducedSheets(frm);
 	},
@@ -6808,8 +6943,10 @@ frappe.ui.form.on('Shaft Production Run Item', {
 				else { core_width = 126; prorate = 2.60; }
 				core_weight = (width / core_width) * prorate;
 			}
-			
-			let calc_net = gw - core_weight;
+
+			const polybag_weight = flt(row.custom_polybag_kgs) || 0;
+			const insert_core_weight = spr_calc_insert_core_weight_kg(row);
+			let calc_net = gw - core_weight - polybag_weight - insert_core_weight;
 			let net_val = calc_net > 0 ? calc_net : gw;
 			net_val = spr_round_net_weight_kg(net_val);
 
@@ -6940,8 +7077,10 @@ frappe.ui.form.on('Shaft Production Run Item', {
 				else { core_width = 126; prorate = 2.60; }
 				core_weight = (width / core_width) * prorate;
 			}
-			
-			let calc_net = gw - core_weight;
+
+			const polybag_weight = flt(row.custom_polybag_kgs) || 0;
+			const insert_core_weight = spr_calc_insert_core_weight_kg(row);
+			let calc_net = gw - core_weight - polybag_weight - insert_core_weight;
 			let net_val = calc_net > 0 ? calc_net : gw;
 			row.net_weight = spr_round_net_weight_kg(net_val);
 		}
@@ -7065,25 +7204,162 @@ frappe.ui.form.on('Shaft Production Run Item', {
 		}
 		_sprLastPrintKey = printKey;
 		_sprLastPrintAt = now;
-		if (typeof frappe.generate_sticker_flow === 'function') {
-			frappe.generate_sticker_flow(row.name, frm);
+
+		const doPrint = function () {
+			if (typeof frappe.generate_sticker_flow === 'function') {
+				frappe.generate_sticker_flow(row.name, frm);
+				return;
+			}
+			if (
+				production_entry.spr_label &&
+				typeof production_entry.spr_label.print_roll === 'function'
+			) {
+				production_entry.spr_label.print_roll(frm.doc.name, row.name);
+				return;
+			}
+			frappe.msgprint(__('Production Label ready to print'));
+		};
+
+		const unit = String(frm.doc.custom_unit || frm.doc.unit || '').toUpperCase();
+		const ic = String(row.item_code || '').toUpperCase();
+		const isLam =
+			cint(frm.doc.custom_is_lamination) ||
+			unit.indexOf('LAMINATION') >= 0 ||
+			ic.indexOf('-107') >= 0 ||
+			ic.indexOf('-104') >= 0;
+		if (!isLam) {
+			doPrint();
 			return;
 		}
-		if (
-			production_entry.spr_label &&
-			typeof production_entry.spr_label.print_roll === 'function'
-		) {
-			production_entry.spr_label.print_roll(frm.doc.name, row.name);
+
+		// Lamination: open label HERE with fabric+lam+BOPP GSM.
+		// Do NOT call generate_sticker_flow — cached sticker JS overwrites it and prints plain 95.
+		const openLamLabel = function (formattedGsm) {
+			const esc = function (v) {
+				return frappe.utils.escape_html(String(v == null ? '' : v));
+			};
+			const doc = frm.doc || {};
+			const quality = String(row.quality || '').trim();
+			const orderCode = String(
+				row.party_code || row.order_code || doc.custom_order_code || doc.order_code || ''
+			).trim();
+			const itemNameSrc = String(row.item_name || '');
+			const mInch = itemNameSrc.match(/W\s*[-–]?\s*(\d+(?:\.\d+)?)/i);
+			const mMm = itemNameSrc.match(/\(\s*(\d+(?:\.\d+)?)\s*MM\s*\)/i);
+			const widthInch = (mInch && mInch[1]) || (parseFloat(row.width_inch || 0) || 0);
+			let widthDisp = String(widthInch) + ' INCHES';
+			if (mMm && mMm[1]) widthDisp += ' ( ' + mMm[1] + ' MM )';
+			const length = String(row.custom_produced_length_mtrs || row.produced_length_mtrs || '0');
+			const gw = (flt(row.gross_weight) || flt(row.net_weight) || 0).toFixed(2);
+			const nw = (flt(row.net_weight) || 0).toFixed(2);
+			const batch = String(row.batch_no || '').trim();
+			let qText = esc(quality);
+			if (orderCode) qText += ' &nbsp;&nbsp;|&nbsp;&nbsp; ' + esc(orderCode);
+			const barcodeData = batch.replace(/\\/g, '').replace(/'/g, '');
+			const html = [
+				'<!DOCTYPE html><html><head><title>Label Preview</title><style>',
+				'body{font-family:Arial,sans-serif;margin:0;background:#f5f5f5;color:#000}',
+				'.btn-panel{padding:10px;text-align:center}',
+				'.btn-panel button{padding:10px 20px;margin:0 5px;font-weight:bold;cursor:pointer}',
+				'.label-container{width:4in;height:4in;margin:12px auto;background:#fff;border:2px solid #000;box-sizing:border-box;padding:10px 15px;display:flex;flex-direction:column;justify-content:space-between;overflow:hidden}',
+				'.header{text-align:center;margin-bottom:6px}',
+				".company{font-family:'Times New Roman',Times,serif;font-size:24px;font-weight:900}",
+				'.email{font-size:13px;font-weight:900}',
+				'.quality{font-size:17px;font-weight:900;text-transform:uppercase;margin-top:3px}',
+				'.body-table table{width:100%;border-collapse:collapse}',
+				'.body-table td{padding:2px;font-size:13px;font-weight:900;line-height:1.15}',
+				'.label{width:39%;text-transform:uppercase}',
+				'.colon{width:4%;text-align:center}',
+				'.value{width:57%;text-transform:uppercase;word-break:break-word}',
+				'.value.gsm-breakdown,.value.width-mm{font-size:12px}',
+				'.footer-row{text-align:center;font-size:15px;font-weight:900;text-transform:uppercase}',
+				'.barcode-section{text-align:center}',
+				'@media print{.btn-panel{display:none!important}@page{size:4in 4in;margin:0}.label-container{margin:0}}',
+				'</style></head><body>',
+				'<div class="btn-panel"><button onclick="window.print()">PRINT</button><button onclick="window.close()">CLOSE</button></div>',
+				'<div class="label-container"><div class="header">',
+				'<div class="company">Jayashree Spun Bond</div>',
+				'<div class="email">enquiry@jayashreespunbond.com</div>',
+				'<div class="quality">' + qText + '</div></div>',
+				'<div class="body-table"><table>',
+				'<tr><td class="label">GSM</td><td class="colon">:</td><td class="value gsm-breakdown">' +
+					esc(formattedGsm) +
+					'</td></tr>',
+				'<tr><td class="label">LENGTH</td><td class="colon">:</td><td class="value">' +
+					esc(length) +
+					' Mtrs</td></tr>',
+				'<tr><td class="label">WIDTH</td><td class="colon">:</td><td class="value' +
+					(mMm && mMm[1] ? ' width-mm' : '') +
+					'">' +
+					esc(widthDisp) +
+					'</td></tr>',
+				'<tr><td class="label">GROSS WEIGHT</td><td class="colon">:</td><td class="value">' +
+					esc(gw) +
+					' Kgs</td></tr>',
+				'<tr><td class="label">NET WEIGHT</td><td class="colon">:</td><td class="value">' +
+					esc(nw) +
+					' Kgs</td></tr>',
+				'</table></div>',
+				'<div><div class="footer-row">BATCH No : ' + esc(batch) + '</div>',
+				'<div class="barcode-section"><svg id="barcode"></svg></div></div></div>',
+				'<script src="https://cdn.jsdelivr.net/npm/jsbarcode@3.11.0/dist/JsBarcode.all.min.js"><\/script>',
+				"<script>if('" +
+					barcodeData +
+					"'){JsBarcode('#barcode','" +
+					barcodeData +
+					"',{format:'CODE128',displayValue:true,text:'" +
+					barcodeData +
+					"',fontSize:12,textMargin:14,height:36,width:1.7,margin:2});}<\/script>",
+				'</body></html>',
+			].join('');
+			const pw = window.open('', '_blank', 'width=900,height=650');
+			if (!pw) {
+				frappe.msgprint(__('Please allow pop-ups to print the label.'));
+				return;
+			}
+			pw.document.write(html);
+			pw.document.close();
+			console.info('[lam-gsm] label opened with GSM=', formattedGsm);
+		};
+
+		const formatGsm = function (p) {
+			p = p || {};
+			const fabric = cint(p.fabric_gsm || row.custom_fabric_gsm || row.fabric_gsm || 0);
+			const lam = cint(p.lam_gsm || row.custom_lam_gsm || row.lam_gsm || 0);
+			const bopp = cint(p.bopp_gsm || row.custom_bopp_gsm || row.bopp_gsm || 0);
+			let total = cint(p.total_gsm || row.gsm || 0);
+			const parts = [];
+			if (fabric) parts.push(String(fabric));
+			if (lam) parts.push(String(lam));
+			if (bopp) parts.push(String(bopp));
+			if (!total && parts.length) total = fabric + lam + bopp;
+			if (p.formatted_gsm) return String(p.formatted_gsm);
+			if (total && parts.length >= 2) return total + ' ( ' + parts.join(' + ') + ' )';
+			return String(total || row.gsm || '');
+		};
+
+		// Prefer values already on the SPI row (no API required).
+		const localFmt = formatGsm({});
+		if (/\(\s*\d+\s*\+/.test(localFmt)) {
+			openLamLabel(localFmt);
 			return;
 		}
-		if (
-			production_entry.spr_roll_label_print &&
-			typeof production_entry.spr_roll_label_print.open === 'function'
-		) {
-			production_entry.spr_roll_label_print.open(frm.doc.name, row.name);
-			return;
-		}
-		frappe.msgprint(__('Production Label ready to print'));
+
+		frappe.call({
+			method: 'production_entry.production_planning.lam_gsm_label.resolve_for_label_direct',
+			args: {
+				item_code: row.item_code || '',
+				item_name: row.item_name || '',
+				total_gsm: cint(row.gsm) || 0,
+				row_name: row.name,
+			},
+			callback: function (r) {
+				openLamLabel(formatGsm((r && r.message) || {}));
+			},
+			error: function () {
+				openLamLabel(formatGsm({}));
+			},
+		});
 	},
 	/** QC / approval label (after Save Row). */
 	custom_qc_approval_label: function (frm, cdt, cdn) {
@@ -8457,4 +8733,900 @@ function ensure_spr_item_stylesheet() {
 		.frappe-control[data-fieldname="items"] .grid-row[class*="spr-gsm-band"] .col,
 		.frappe-control[data-fieldname="items"] .grid-row[class*="spr-gsm-band"] input,
 		.frappe-control[data-fieldname="items"] .grid-row[class*="spr-gsm-band"] select,
-		.frappe-control[data-fieldname="items"] .grid-r
+		.frappe-control[data-fieldname="items"] .grid-row[class*="spr-gsm-band"] textarea,
+		.frappe-control[data-fieldname="items"] .grid-row[class*="spr-gsm-band"] a,
+		.fieldname-items .grid-row[class*="spr-gsm-band"] .static-value,
+		.fieldname-items .grid-row[class*="spr-gsm-band"] .row-index,
+		.fieldname-items .grid-row[class*="spr-gsm-band"] input,
+		.fieldname-items .grid-row[class*="spr-gsm-band"] select {
+			color: #111827 !important;
+		}
+		.form-group[data-fieldname="items"] .grid-row.spr-gsm-pending .static-value,
+		.form-group[data-fieldname="items"] .grid-row.spr-gsm-pending .row-index,
+		.frappe-control[data-fieldname="items"] .grid-row.spr-gsm-pending .static-value,
+		.fieldname-items .grid-row.spr-gsm-pending .static-value {
+			color: #4b5563 !important;
+		}
+		.spr-items-wrap .dt-row.spr-gsm-band-0 .dt-cell, .spr-items-wrap .dt-row.spr-gsm-band-0 td { background-color: #bbf7d0 !important; }
+		.spr-items-wrap .dt-row.spr-gsm-band-1 .dt-cell, .spr-items-wrap .dt-row.spr-gsm-band-1 td { background-color: #eab308 !important; }
+		.spr-items-wrap .dt-row.spr-gsm-band-2 .dt-cell, .spr-items-wrap .dt-row.spr-gsm-band-2 td { background-color: #fb923c !important; }
+		.spr-items-wrap .dt-row.spr-gsm-band-3 .dt-cell, .spr-items-wrap .dt-row.spr-gsm-band-3 td { background-color: #fecaca !important; }
+		.spr-items-wrap .dt-row.spr-gsm-pending .dt-cell, .spr-items-wrap .dt-row.spr-gsm-pending td { background-color: #f3f4f6 !important; }
+		/* Selected / active row (editing) — Frappe defaults to white; keep GSM band visible */
+		.spr-items-wrap .dt-row.selected.spr-gsm-band-0, .spr-items-wrap .dt-row.active.spr-gsm-band-0,
+		.form-group[data-fieldname="items"] .dt-row.selected.spr-gsm-band-0,
+		.frappe-control[data-fieldname="items"] .dt-row.selected.spr-gsm-band-0,
+		.fieldname-items .dt-row.selected.spr-gsm-band-0,
+		.spr-items-wrap .grid-row.selected.spr-gsm-band-0, .spr-items-wrap .grid-row.grid-row-open.spr-gsm-band-0 { background-color: #bbf7d0 !important; }
+		.spr-items-wrap .dt-row.selected.spr-gsm-band-1, .spr-items-wrap .dt-row.active.spr-gsm-band-1,
+		.form-group[data-fieldname="items"] .dt-row.selected.spr-gsm-band-1,
+		.frappe-control[data-fieldname="items"] .dt-row.selected.spr-gsm-band-1,
+		.fieldname-items .dt-row.selected.spr-gsm-band-1,
+		.spr-items-wrap .grid-row.selected.spr-gsm-band-1, .spr-items-wrap .grid-row.grid-row-open.spr-gsm-band-1 { background-color: #eab308 !important; }
+		.spr-items-wrap .dt-row.selected.spr-gsm-band-2, .spr-items-wrap .dt-row.active.spr-gsm-band-2,
+		.form-group[data-fieldname="items"] .dt-row.selected.spr-gsm-band-2,
+		.frappe-control[data-fieldname="items"] .dt-row.selected.spr-gsm-band-2,
+		.fieldname-items .dt-row.selected.spr-gsm-band-2,
+		.spr-items-wrap .grid-row.selected.spr-gsm-band-2, .spr-items-wrap .grid-row.grid-row-open.spr-gsm-band-2 { background-color: #fb923c !important; }
+		.spr-items-wrap .dt-row.selected.spr-gsm-band-3, .spr-items-wrap .dt-row.active.spr-gsm-band-3,
+		.form-group[data-fieldname="items"] .dt-row.selected.spr-gsm-band-3,
+		.frappe-control[data-fieldname="items"] .dt-row.selected.spr-gsm-band-3,
+		.fieldname-items .dt-row.selected.spr-gsm-band-3,
+		.spr-items-wrap .grid-row.selected.spr-gsm-band-3, .spr-items-wrap .grid-row.grid-row-open.spr-gsm-band-3 { background-color: #fecaca !important; }
+		.spr-items-wrap .dt-row.selected.spr-gsm-pending, .spr-items-wrap .grid-row.selected.spr-gsm-pending { background-color: #f3f4f6 !important; }
+		/* Submitted / read-only child table: rows are often plain tbody tr */
+		.spr-items-wrap tbody tr.spr-gsm-band-0 td, .spr-items-wrap tbody tr.spr-gsm-band-0 th { background-color: #bbf7d0 !important; }
+		.spr-items-wrap tbody tr.spr-gsm-band-1 td, .spr-items-wrap tbody tr.spr-gsm-band-1 th { background-color: #eab308 !important; }
+		.spr-items-wrap tbody tr.spr-gsm-band-2 td, .spr-items-wrap tbody tr.spr-gsm-band-2 th { background-color: #fb923c !important; }
+		.spr-items-wrap tbody tr.spr-gsm-band-3 td, .spr-items-wrap tbody tr.spr-gsm-band-3 th { background-color: #fecaca !important; }
+		.spr-items-wrap tbody tr.spr-gsm-pending td, .spr-items-wrap tbody tr.spr-gsm-pending th { background-color: #f3f4f6 !important; }
+		.form-readonly .spr-items-wrap .dt-row.spr-gsm-band-0, .form-readonly .spr-items-wrap .grid-row.spr-gsm-band-0,
+		.form-readonly .spr-items-wrap tbody tr.spr-gsm-band-0 td { background-color: #bbf7d0 !important; }
+		.form-readonly .spr-items-wrap .dt-row.spr-gsm-band-1, .form-readonly .spr-items-wrap .grid-row.spr-gsm-band-1,
+		.form-readonly .spr-items-wrap tbody tr.spr-gsm-band-1 td { background-color: #eab308 !important; }
+		.form-readonly .spr-items-wrap .dt-row.spr-gsm-band-2, .form-readonly .spr-items-wrap .grid-row.spr-gsm-band-2,
+		.form-readonly .spr-items-wrap tbody tr.spr-gsm-band-2 td { background-color: #fb923c !important; }
+		.form-readonly .spr-items-wrap .dt-row.spr-gsm-band-3, .form-readonly .spr-items-wrap .grid-row.spr-gsm-band-3,
+		.form-readonly .spr-items-wrap tbody tr.spr-gsm-band-3 td { background-color: #fecaca !important; }
+		.form-readonly .spr-items-wrap .dt-row.spr-gsm-pending, .form-readonly .spr-items-wrap .grid-row.spr-gsm-pending,
+		.form-readonly .spr-items-wrap tbody tr.spr-gsm-pending td { background-color: #f3f4f6 !important; }
+		.spr-items-wrap.spr-doc-submitted .dt-row.spr-gsm-band-0, .spr-items-wrap.spr-doc-submitted .grid-row.spr-gsm-band-0,
+		.spr-items-wrap.spr-doc-submitted tbody tr.spr-gsm-band-0 td { background-color: #bbf7d0 !important; }
+		.spr-items-wrap.spr-doc-submitted .dt-row.spr-gsm-band-1, .spr-items-wrap.spr-doc-submitted .grid-row.spr-gsm-band-1,
+		.spr-items-wrap.spr-doc-submitted tbody tr.spr-gsm-band-1 td { background-color: #eab308 !important; }
+		.spr-items-wrap.spr-doc-submitted .dt-row.spr-gsm-band-2, .spr-items-wrap.spr-doc-submitted .grid-row.spr-gsm-band-2,
+		.spr-items-wrap.spr-doc-submitted tbody tr.spr-gsm-band-2 td { background-color: #fb923c !important; }
+		.spr-items-wrap.spr-doc-submitted .dt-row.spr-gsm-band-3, .spr-items-wrap.spr-doc-submitted .grid-row.spr-gsm-band-3,
+		.spr-items-wrap.spr-doc-submitted tbody tr.spr-gsm-band-3 td { background-color: #fecaca !important; }
+		.spr-items-wrap.spr-doc-submitted .dt-row.spr-gsm-pending, .spr-items-wrap.spr-doc-submitted .grid-row.spr-gsm-pending,
+		.spr-items-wrap.spr-doc-submitted tbody tr.spr-gsm-pending td { background-color: #f3f4f6 !important; }
+		/* Wide min-width forces horizontal scroll instead of squeezing columns after Save. */
+		.spr-items-wrap .form-grid {
+			min-width: 2600px;
+		}
+		.spr-shaft-jobs-wrap .form-grid {
+			min-width: 1200px;
+		}
+		.spr-items-wrap.spr-doc-submitted .form-grid,
+		.spr-shaft-jobs-wrap.spr-doc-submitted .form-grid {
+			min-width: 2600px;
+		}
+		.spr-items-wrap .grid-row .col[data-fieldname="color"],
+		.spr-items-wrap .grid-row [data-fieldname="color"],
+		.spr-items-wrap .grid-heading-row [data-fieldname="color"],
+		.spr-items-wrap .grid-heading-row .grid-static-col[data-fieldname="color"],
+		.spr-shaft-jobs-wrap .grid-row .col[data-fieldname="color"],
+		.spr-shaft-jobs-wrap .grid-row [data-fieldname="color"],
+		.spr-shaft-jobs-wrap .grid-heading-row [data-fieldname="color"],
+		.spr-shaft-jobs-wrap .grid-heading-row .grid-static-col[data-fieldname="color"] {
+			min-width: 112px !important;
+		}
+		.spr-items-wrap .grid-row .col[data-fieldname="party_code"],
+		.spr-items-wrap .grid-row [data-fieldname="party_code"],
+		.spr-items-wrap .grid-heading-row [data-fieldname="party_code"],
+		.spr-items-wrap .grid-heading-row .grid-static-col[data-fieldname="party_code"],
+		.spr-shaft-jobs-wrap .grid-row .col[data-fieldname="party_code"],
+		.spr-shaft-jobs-wrap .grid-row [data-fieldname="party_code"],
+		.spr-shaft-jobs-wrap .grid-heading-row [data-fieldname="party_code"],
+		.spr-shaft-jobs-wrap .grid-heading-row .grid-static-col[data-fieldname="party_code"] {
+			min-width: 92px !important;
+		}
+		.spr-items-wrap .grid-row .col[data-fieldname="save_row"],
+		.spr-items-wrap .grid-row [data-fieldname="save_row"],
+		.spr-items-wrap .grid-heading-row [data-fieldname="save_row"],
+		.spr-items-wrap .grid-heading-row .grid-static-col[data-fieldname="save_row"] {
+			min-width: 88px !important;
+		}
+		.spr-items-wrap .grid-heading-row [data-fieldname="edit_row"],
+		.spr-items-wrap .grid-heading-row .grid-static-col[data-fieldname="edit_row"],
+		.spr-items-wrap .grid-row .col[data-fieldname="edit_row"],
+		.spr-items-wrap .grid-row [data-fieldname="edit_row"] {
+			min-width: 72px !important;
+		}
+		.spr-items-wrap .grid-row .col[data-fieldname="item_code"],
+		.spr-items-wrap .grid-row .col[data-fieldname="item_name"],
+		.spr-items-wrap .grid-row .col[data-fieldname="work_order"],
+		.spr-items-wrap .grid-row .col[data-fieldname="batch_no"],
+		.spr-items-wrap .grid-heading-row [data-fieldname="item_code"],
+		.spr-items-wrap .grid-heading-row [data-fieldname="item_name"],
+		.spr-items-wrap .grid-heading-row [data-fieldname="work_order"],
+		.spr-items-wrap .grid-heading-row [data-fieldname="batch_no"] {
+			min-width: 96px !important;
+		}
+		.spr-grid-wrap .form-grid-container,
+		.spr-grid-wrap.spr-doc-submitted .form-grid-container,
+		.spr-grid-wrap.spr-doc-submitted .form-grid,
+		.spr-items-wrap.spr-doc-submitted .form-grid-container,
+		.spr-shaft-jobs-wrap.spr-doc-submitted .form-grid-container,
+		.spr-bundle-calc-wrap.spr-doc-submitted .form-grid-container {
+			min-height: 200px !important;
+		}
+		.spr-grid-wrap.spr-doc-submitted .grid-body .rows,
+		.spr-items-wrap.spr-doc-submitted .grid-body .rows,
+		.spr-shaft-jobs-wrap.spr-doc-submitted .grid-body .rows {
+			min-height: 88px !important;
+			display: block !important;
+		}
+		.spr-items-wrap .form-grid-container,
+		.spr-shaft-jobs-wrap .form-grid-container,
+		.spr-bundle-calc-wrap .form-grid-container {
+			overflow-x: auto;
+			max-width: 100%;
+			min-height: 120px;
+		}
+		.spr-shaft-jobs-wrap.spr-doc-submitted .form-grid-container,
+		.spr-shaft-jobs-wrap.spr-doc-submitted .grid-body .rows {
+			min-height: 88px !important;
+		}
+		.spr-shaft-jobs-wrap.spr-doc-submitted .grid-row {
+			min-height: 42px !important;
+		}
+		.spr-grid-wrap .grid-body .rows,
+		.spr-items-wrap .grid-body .rows,
+		.spr-shaft-jobs-wrap .grid-body .rows,
+		.spr-bundle-calc-wrap .grid-body .rows {
+			min-height: 48px;
+		}
+		.spr-shaft-jobs-wrap .grid-heading-row .grid-settings,
+		.spr-shaft-jobs-wrap .grid-heading-row .configure-columns,
+		.spr-bundle-calc-wrap .grid-heading-row .grid-settings,
+		.spr-bundle-calc-wrap .grid-heading-row .configure-columns,
+		.spr-items-wrap .grid-heading-row .grid-settings,
+		.spr-items-wrap .grid-heading-row .configure-columns {
+			pointer-events: auto !important;
+			position: relative;
+			z-index: 6;
+			min-width: 28px;
+		}
+		.spr-items-wrap .grid-heading-row .grid-static-col:last-child {
+			min-width: 32px;
+		}
+		/* Header/body structural cols — match nested .data-row cells, not only direct children */
+		.spr-items-wrap .grid-heading-row .row-check,
+		.spr-shaft-jobs-wrap .grid-heading-row .row-check,
+		.spr-items-wrap .grid-body .grid-row:not(.grid-form-row) .row-check,
+		.spr-shaft-jobs-wrap .grid-body .grid-row:not(.grid-form-row) .row-check {
+			flex: 0 0 36px !important;
+			min-width: 36px !important;
+			max-width: 36px !important;
+			width: 36px !important;
+		}
+		.spr-items-wrap .grid-heading-row .row-index,
+		.spr-shaft-jobs-wrap .grid-heading-row .row-index,
+		.spr-items-wrap .grid-body .grid-row:not(.grid-form-row) .row-index,
+		.spr-shaft-jobs-wrap .grid-body .grid-row:not(.grid-form-row) .row-index {
+			flex: 0 0 60px !important;
+			min-width: 60px !important;
+			max-width: 60px !important;
+			width: 60px !important;
+		}
+		.spr-items-wrap .grid-heading-row,
+		.spr-shaft-jobs-wrap .grid-heading-row,
+		.spr-items-wrap .grid-body .rows > .grid-row:not(.grid-form-row),
+		.spr-shaft-jobs-wrap .grid-body .rows > .grid-row:not(.grid-form-row) {
+			flex-wrap: nowrap;
+		}
+	`;
+	$('head').append(`<style data-spr-items="${sprItemsCssVer}">${css}</style>`);
+}
+
+/** Apply row_locked / row_ready_for_print to grid DOM (Print Label only after Save Row). */
+function spr_apply_items_row_lock_ui(frm) {
+	const grid = frm.fields_dict.items && frm.fields_dict.items.grid;
+	if (!grid) {
+		return;
+	}
+	const items = frm.doc.items || [];
+	const $domRows = sprGetItemsDatatableBodyRows(frm);
+	items.forEach(function (doc, idx) {
+		let $wrap = sprFindItemsRowDomByDocname(frm, doc, idx);
+		if (!$wrap || !$wrap.length) {
+			if ($domRows && $domRows.length > idx && frm.page_length && idx < frm.page_length) {
+				$wrap = $($domRows.get(idx));
+			}
+		}
+		if (!$wrap || !$wrap.length) {
+			$wrap = sprResolveItemsRowWrapper(frm, doc, grid, idx);
+		}
+		if (!$wrap || !$wrap.length) {
+			return;
+		}
+		if (doc.name) {
+			$wrap.attr('data-spr-row-name', doc.name);
+			if (!$wrap.attr('data-docname')) {
+				$wrap.attr('data-docname', doc.name);
+			}
+		}
+		const locked = cint(doc.row_locked);
+		const labelReady = cint(doc.row_ready_for_print) && locked;
+		const $inner = $wrap.find('.grid-row').first();
+		$wrap.addClass('spr-spr-row');
+		$wrap.toggleClass('spr-spr-row-locked', !!locked);
+		$wrap.toggleClass('spr-spr-row-label-ready', !!labelReady);
+		if ($inner.length) {
+			$inner.addClass('spr-spr-row');
+			$inner.toggleClass('spr-spr-row-locked', !!locked);
+			$inner.toggleClass('spr-spr-row-label-ready', !!labelReady);
+		}
+	});
+}
+
+const SPR_GSM_BG = ['#bbf7d0', '#eab308', '#fb923c', '#fecaca'];
+/** Neutral row when GSM compare not yet possible (no blue). */
+const SPR_GSM_PENDING_BG = '#f3f4f6';
+
+function sprSetRowBgImportant($el, color) {
+	if (!$el || !$el.length) {
+		return;
+	}
+	const set = function (node) {
+		if (node && node.style) {
+			node.style.setProperty('background-color', color, 'important');
+		}
+	};
+	$el.each(function () {
+		set(this);
+	});
+	$el.find(
+		'td, .col, .static-value, .editable-row, .row-index, .dt-cell, .form-in-grid, .form-section, .frappe-control, .control-input, .control-value'
+	).each(function () {
+		set(this);
+	});
+}
+
+function sprApplyGsmRowVisual($row, bandOrPending) {
+	if (!$row || !$row.length) {
+		return;
+	}
+	if (bandOrPending === 'pending') {
+		sprSetRowBgImportant($row, SPR_GSM_PENDING_BG);
+		return;
+	}
+	const n = Number(bandOrPending);
+	if (n >= 0 && n < SPR_GSM_BG.length) {
+		sprSetRowBgImportant($row, SPR_GSM_BG[n]);
+	}
+}
+
+function sprClearRowBg($row) {
+	if (!$row || !$row.length) {
+		return;
+	}
+	const clear = function (node) {
+		if (node && node.style) {
+			node.style.removeProperty('background-color');
+		}
+	};
+	$row.each(function () {
+		clear(this);
+	});
+	$row.find(
+		'td, .col, .static-value, .editable-row, .row-index, .dt-cell, .form-in-grid, .form-section, .frappe-control, .control-input, .control-value'
+	).each(function () {
+		clear(this);
+	});
+}
+
+function sprEnsureItemsGridObserver(frm) {
+	if (!frm || !frm.fields_dict || !frm.fields_dict.items) return;
+	const $wrap = frm.fields_dict.items.$wrapper;
+	if (!$wrap || !$wrap.length) return;
+	
+	if (frm.__spr_items_grid_observer) return;
+	const MutationObserver = window.MutationObserver || window.WebKitMutationObserver;
+	if (!MutationObserver) return;
+	
+	const observer = new MutationObserver(function (mutations) {
+		let shouldUpdate = false;
+		for (let i = 0; i < mutations.length; i++) {
+			if (mutations[i].type === 'childList' && mutations[i].addedNodes.length > 0) {
+				shouldUpdate = true;
+				break;
+			}
+		}
+		if (shouldUpdate && !spr_items_grid_is_editing(frm)) {
+			spr_schedule_grid_ui_debounced(frm, { delay: 150, columns: false });
+		}
+	});
+	
+	observer.observe($wrap.get(0), { childList: true, subtree: true, attributes: false });
+	frm.__spr_items_grid_observer = observer;
+}
+
+function schedule_spr_item_row_styles(frm) {
+	if (!frm.fields_dict.items || !frm.fields_dict.items.grid) {
+		return;
+	}
+	if (spr_items_grid_is_editing(frm)) {
+		frm._spr_row_styles_pending = true;
+		return;
+	}
+	spr_apply_grid_wrap_classes(frm);
+	ensure_spr_item_stylesheet();
+	spr_schedule_grid_ui_debounced(frm, { delay: 120, columns: false });
+}
+
+/** Rebuild child grid columns so headers match row data (draft + submitted). */
+function spr_force_child_grids_realign(frm) {
+	if (!frm || !frm.fields_dict) {
+		return;
+	}
+	if (spr_is_submitted_spr(frm) && frm._spr_submitted_grids_stable) {
+		return;
+	}
+	if (spr_should_block_grid_realign(frm)) {
+		return;
+	}
+	const cg = spr_get_grid_columns_module();
+	if (!cg || typeof cg.apply !== 'function') {
+		return;
+	}
+	const itemCols = (spr_get_items_list_view_config(frm) && spr_get_items_list_view_config(frm).show) || [];
+	const jobCols = spr_build_shaft_jobs_show_list(frm) || [];
+	if (!itemCols.length && !jobCols.length) {
+		return;
+	}
+	spr_reset_items_grid_field_visibility(frm);
+	spr_reset_shaft_jobs_grid_field_visibility(frm);
+	if (itemCols.length && frm.fields_dict.items) {
+		spr_install_items_grid_column_guard(frm);
+		cg.apply(frm, 'items', SPR_SPI_DOCTYPE, itemCols, { fullRefresh: true });
+	}
+	if (jobCols.length && frm.fields_dict.shaft_jobs) {
+		spr_install_shaft_jobs_grid_column_guard(frm);
+		cg.apply(frm, 'shaft_jobs', 'Shaft Production Run Job', jobCols, { fullRefresh: true });
+	}
+	spr_apply_grid_wrap_classes(frm);
+	spr_ensure_child_grid_heights(frm);
+	spr_apply_spr_child_grid_min_widths(frm);
+	['shaft_jobs', 'items'].forEach(function (fn) {
+		spr_force_grid_realign(frm, fn);
+		if (cg.sync_header_scroll) {
+			cg.sync_header_scroll(frm, fn);
+		} else {
+			spr_light_grid_scroll_sync(frm, fn);
+		}
+	});
+	spr_apply_spr_child_grid_min_widths(frm);
+	['items', 'shaft_jobs'].forEach(function (fn) {
+		spr_repair_child_grid_alignment(frm, fn);
+	});
+	spr_reapply_item_row_styles_with_retries(frm, [80, 280]);
+}
+
+/** Staggered realign after save / row save — fixes header collapse on draft SPR. */
+function spr_schedule_child_grids_realign(frm, delays) {
+	if (!frm) {
+		return;
+	}
+	const times = delays || [0, 250, 600, 1200];
+	const key = '_spr_child_realign_gen';
+	const gen = (frm[key] || 0) + 1;
+	frm[key] = gen;
+	times.forEach(function (ms) {
+		setTimeout(function () {
+			if (!frm || frm[key] !== gen) {
+				return;
+			}
+			spr_force_child_grids_realign(frm);
+		}, ms);
+	});
+}
+
+/** Submitted SPR: extra staggered passes after docstatus change. */
+function spr_force_submitted_child_grids_realign(frm) {
+	spr_schedule_child_grids_realign(frm, [0, 300, 700, 1400]);
+}
+
+/** @deprecated use spr_force_submitted_child_grids_realign */
+function spr_force_submitted_items_grid_realign(frm) {
+	spr_force_submitted_child_grids_realign(frm);
+}
+
+/** Show manufacture summary after submit — retries until HTML is ready (reload timing). */
+function spr_show_submit_summary_with_retries(frm, delays) {
+	if (!frm || !frm.doc || !frm.doc.name || cint(frm.doc.docstatus) !== 1) {
+		return;
+	}
+	const times = delays || [600, 1500, 3000, 6000, 12000];
+	times.forEach(function (ms) {
+		setTimeout(function () {
+			if (!frm || !frm.doc || !frm.doc.name || frm._spr_summary_shown) {
+				return;
+			}
+			frappe.call({
+				method:
+					'production_entry.production_planning.doctype.shaft_production_run.shaft_production_run.spr_get_submit_summary',
+				args: { shaft_production_run: frm.doc.name },
+				freeze: false,
+				callback: function (r) {
+					const d = (r && r.message) || {};
+					if (!d.html || frm._spr_summary_shown) {
+						return;
+					}
+					frm._spr_summary_shown = true;
+					frm._spr_pending_summary = false;
+					spr_show_manufacture_summary_dialog(frm, d.html, d.title);
+				},
+			});
+		}, ms);
+	});
+}
+
+/** Re-apply GSM row colours after grid DOM rebuild (save / reopen / column sync). */
+function spr_reapply_item_row_styles_with_retries(frm, delays) {
+	if (!frm || !frm.fields_dict || !frm.fields_dict.items) {
+		return;
+	}
+	if (spr_should_use_lightweight_grid_pass(frm)) {
+		delays = [320];
+	}
+	ensure_spr_item_stylesheet();
+	spr_apply_grid_wrap_classes(frm);
+	const times = delays || [0, 500];
+	times.forEach(function (ms) {
+		setTimeout(function () {
+			if (!frm || !frm.fields_dict || !frm.fields_dict.items) {
+				return;
+			}
+			if (spr_items_grid_is_editing(frm)) {
+				return;
+			}
+			apply_spr_item_row_styles(frm);
+		}, ms);
+	});
+}
+
+/** After save — GSM row colours + min-widths only (no full grid rebuild / blink). */
+function spr_schedule_item_row_styles_after_doc_write(frm) {
+	if (!frm || !frm.fields_dict) {
+		return;
+	}
+	ensure_spr_item_stylesheet();
+	const gc = spr_get_grid_columns_module();
+	const run = function () {
+		if (!frm || !frm.fields_dict) {
+			return;
+		}
+		spr_apply_spr_child_grid_min_widths(frm);
+		if (!spr_items_grid_is_editing(frm)) {
+			apply_spr_item_row_styles(frm);
+		}
+	};
+	if (gc && typeof gc.debounce === 'function') {
+		gc.debounce(frm, 'spr_doc_write_realign', run, 180);
+	} else {
+		setTimeout(run, 180);
+	}
+}
+
+function sprResolveItemsRowElement(frm, doc, grid, idx) {
+	let $row = null;
+	const byName = doc && doc.name && grid.grid_rows_by_docname && grid.grid_rows_by_docname[doc.name];
+	if (byName) {
+		if (byName.row && byName.row.length) {
+			$row = byName.row;
+		} else if (byName.wrapper && byName.wrapper.length) {
+			$row = byName.wrapper;
+		}
+	}
+	const $wrap = frm.fields_dict.items.$wrapper;
+	if ((!$row || !$row.length) && $wrap && $wrap.length && doc && doc.name) {
+		$row = $wrap.find('.grid-row[data-docname="' + doc.name + '"]');
+		if (!$row.length) {
+			$row = $wrap.find('.grid-row[data-name="' + doc.name + '"]');
+		}
+		if (!$row.length) {
+			$row = $wrap.find('[data-name="' + doc.name + '"]').closest('.grid-row, .grid-form-row, tr');
+		}
+		if (!$row.length) {
+			$row = $wrap
+				.find('.form-in-grid [data-name="' + doc.name + '"]')
+				.closest('.grid-row, tr, .dt-row');
+		}
+	}
+	const $fb =
+		$wrap && $wrap.length
+			? $wrap.find(
+					'.grid-body .grid-row, .form-grid .grid-row, .form-grid .rows .grid-row, .datatable .dt-row, tbody tr[data-idx]'
+				)
+			: $();
+	if ((!$row || !$row.length) && $fb.length > idx) {
+		$row = $($fb.get(idx));
+	}
+	// Frappe DataTable child grid: rows are often .dt-row only (no grid-row / docname on row)
+	if ((!$row || !$row.length) && $wrap && $wrap.length) {
+		const $dtOnly = $wrap.find('.datatable .dt-row:not(.dt-row-filter)');
+		if ($dtOnly.length > idx) {
+			$row = $($dtOnly.get(idx));
+		}
+	}
+	return $row;
+}
+
+/**
+ * All visible DataTable body rows in order. Prefer this over grid.grid_rows[idx] — Frappe often only
+ * wires row 0 there while rows 1+ still exist in the DOM (causes only-first-row coloring).
+ */
+function sprGetItemsDatatableBodyRows(frm) {
+	const $wrap = frm.fields_dict.items && frm.fields_dict.items.$wrapper;
+	if (!$wrap || !$wrap.length) {
+		return null;
+	}
+	const selectors = [
+		'.datatable-body .dt-row',
+		'.dt-scrollable .datatable-body .dt-row',
+		'.dt-scrollable .dt-row',
+		'.datatable .dt-row:not(.dt-row-filter)',
+		'.dt-row:not(.dt-row-filter)',
+	];
+	let $rows = $();
+	for (let i = 0; i < selectors.length; i++) {
+		const $f = $wrap.find(selectors[i]);
+		if ($f.length) {
+			$rows = $f;
+			break;
+		}
+	}
+	if (!$rows.length) {
+		$rows = $wrap.find('tbody tr[data-idx], .grid-body .grid-row').not('.grid-form-row');
+	}
+	if (!$rows.length) {
+		return null;
+	}
+	$rows = $rows.filter(function () {
+		const $t = $(this);
+		if ($t.hasClass('dt-row-header') || $t.closest('.dt-row-header').length) {
+			return false;
+		}
+		if ($t.closest('thead').length) {
+			return false;
+		}
+		return true;
+	});
+	return $rows.length ? $rows : null;
+}
+
+/** DataTable / grid: row index matches `items` child order on cloud (grid_rows_by_docname often incomplete). */
+function sprGetPrimaryItemsRowTarget(frm, idx) {
+	const $wrap = frm.fields_dict.items && frm.fields_dict.items.$wrapper;
+	if (!$wrap || !$wrap.length) {
+		return null;
+	}
+	let $dt = $wrap.find('.datatable .dt-row:not(.dt-row-filter)');
+	if (!$dt.length) {
+		$dt = $wrap.find('.dt-scrollable .dt-row:not(.dt-row-filter)');
+	}
+	if (!$dt.length) {
+		$dt = $wrap.find('.dt-row:not(.dt-row-filter)');
+	}
+	if ($dt.length > idx) {
+		return $($dt.get(idx));
+	}
+	const $gr = $wrap.find('.grid-body .grid-row').not('.grid-form-row');
+	if ($gr.length > idx) {
+		return $($gr.get(idx));
+	}
+	return null;
+}
+
+/**
+ * Prefer Frappe GridRow at index (matches child table order; works when DataTable only mounts row 0 in DOM).
+ * Then docname lookup, then DOM fallbacks.
+ */
+function sprResolveItemsRowWrapper(frm, doc, grid, idx) {
+	let gr = null;
+	if (grid && grid.grid_rows && grid.grid_rows[idx] !== undefined) {
+		gr = grid.grid_rows[idx];
+	}
+	if (gr) {
+		if (gr.wrapper && gr.wrapper.length) {
+			return gr.wrapper;
+		}
+		if (gr.row && gr.row.length) {
+			return gr.row;
+		}
+	}
+	gr = doc && doc.name && grid.grid_rows_by_docname && grid.grid_rows_by_docname[doc.name];
+	if (gr) {
+		if (gr.wrapper && gr.wrapper.length) {
+			return gr.wrapper;
+		}
+		if (gr.row && gr.row.length) {
+			return gr.row;
+		}
+	}
+	const $byIdx = sprGetPrimaryItemsRowTarget(frm, idx);
+	if ($byIdx && $byIdx.length) {
+		return $byIdx;
+	}
+	return sprResolveItemsRowElement(frm, doc, grid, idx);
+}
+
+/** Resolve the visible row node for a child row (Frappe 16 DataTable uses .dt-row; index order can diverge). */
+function sprFindItemsRowDomByDocname(frm, doc, idx) {
+	const grid = frm.fields_dict.items && frm.fields_dict.items.grid;
+	const $wrap = frm.fields_dict.items && frm.fields_dict.items.$wrapper;
+	
+	if ($wrap && $wrap.length && idx !== undefined && idx !== null) {
+		const $byRowIdx = $wrap.find('.dt-row[data-row-index="' + idx + '"]');
+		if ($byRowIdx.length) return $byRowIdx.first();
+	}
+	
+	if (grid && grid.grid_rows && grid.grid_rows.length) {
+		for (let i = 0; i < grid.grid_rows.length; i++) {
+			const gr = grid.grid_rows[i];
+			if (!gr || !gr.doc || gr.doc.name !== doc.name) {
+				continue;
+			}
+			if (gr.wrapper && gr.wrapper.length) {
+				return gr.wrapper;
+			}
+			if (gr.row && gr.row.length) {
+				return gr.row;
+			}
+		}
+	}
+	const grByName = doc && doc.name && grid && grid.grid_rows_by_docname && grid.grid_rows_by_docname[doc.name];
+	if (grByName) {
+		if (grByName.wrapper && grByName.wrapper.length) {
+			return grByName.wrapper;
+		}
+		if (grByName.row && grByName.row.length) {
+			return grByName.row;
+		}
+	}
+	if (!$wrap || !$wrap.length || !doc || !doc.name) {
+		return null;
+	}
+	const name = String(doc.name);
+	const $byDom = $wrap.find('.datatable .dt-row, .dt-row, .grid-row, tbody tr[data-idx]').filter(function () {
+		const $t = $(this);
+		return $t.attr('data-docname') === name || $t.attr('data-name') === name;
+	});
+	return $byDom.length ? $byDom.first() : null;
+}
+
+function sprCollectItemRowTargets(frm, doc, idx, $primaryRow, $wrap) {
+	if (!$wrap || !$wrap.length) {
+		$wrap = frm.fields_dict.items && frm.fields_dict.items.$wrapper;
+	}
+	let $targets = $();
+	if ($primaryRow && $primaryRow.length) {
+		$targets = $targets.add($primaryRow);
+		const $ed = $primaryRow.closest('.editable-row');
+		if ($ed && $ed.length) {
+			$targets = $targets.add($ed);
+		}
+	}
+	if (!doc || !doc.name || !$wrap || !$wrap.length) {
+		return $targets;
+	}
+	const $byDoc = $wrap.find('.grid-row, .dt-row').filter(function () {
+		const $t = $(this);
+		return $t.attr('data-docname') === doc.name || $t.attr('data-name') === doc.name;
+	});
+	$targets = $targets.add($byDoc);
+	const $formRows = $wrap.find('.grid-form-row').filter(function () {
+		return $(this).find('[data-name="' + doc.name + '"]').length > 0;
+	});
+	$targets = $targets.add($formRows);
+	const $fig = $wrap.find('.form-in-grid').filter(function () {
+		return $(this).find('[data-name="' + doc.name + '"]').length > 0;
+	});
+	$fig.each(function () {
+		const $p = $(this).closest('.grid-form-row, .grid-row, tr, .dt-row');
+		if ($p.length) {
+			$targets = $targets.add($p);
+		}
+	});
+	return $targets;
+}
+
+function apply_spr_item_row_styles(frm) {
+	if (!frm || !frm.doc) {
+		return;
+	}
+	if (spr_items_grid_is_editing(frm)) {
+		frm._spr_row_styles_pending = true;
+		return;
+	}
+	if (frm._spr_applying_row_styles) {
+		return;
+	}
+	const itemsFd = spr_get_field_dict(frm, 'items');
+	const grid = itemsFd && itemsFd.grid;
+	if (!grid) {
+		return;
+	}
+	frm._spr_applying_row_styles = true;
+	const bandClasses = ['spr-gsm-band-0', 'spr-gsm-band-1', 'spr-gsm-band-2', 'spr-gsm-band-3'];
+	const baseClasses =
+		'spr-gsm-band-0 spr-gsm-band-1 spr-gsm-band-2 spr-gsm-band-3 spr-gsm-pending';
+	const items = frm.doc.items || [];
+	const $domRows = sprGetItemsDatatableBodyRows(frm);
+	const $wrap = itemsFd.$wrapper;
+	const styleCap = spr_is_submitted_spr(frm) && items.length > 25 ? 25 : items.length;
+
+	items.forEach(function (doc, idx) {
+		if (idx >= styleCap) {
+			return;
+		}
+		// Try multiple resolution methods to find row element for DataTable / Frappe grids
+		let $row = null;
+		
+		// Method 1: Try by index or docname first
+		if (!$row || !$row.length) {
+			$row = sprFindItemsRowDomByDocname(frm, doc, idx);
+		}
+		
+		
+		// Method 2: Use DOM rows array by index (DataTable body rows in order)
+		// WARNING: This is unsafe for paginated grids if idx > visible rows, so only use if idx matches visible length
+		if ((!$row || !$row.length) && $domRows && $domRows.length > idx && frm.page_length && idx < frm.page_length) {
+			$row = $($domRows.get(idx));
+		}
+		
+		// Method 3: Try wrapper resolution by index
+		if (!$row || !$row.length) {
+			$row = sprResolveItemsRowWrapper(frm, doc, grid, idx);
+		}
+		
+		// Method 4: Direct selector search if other methods fail
+		// Skip for large grids (>20 rows) — this DOM scan is O(N²) and causes major lag
+		if ((!$row || !$row.length) && $wrap && $wrap.length && doc && doc.name && items.length <= 20) {
+			$row = $wrap
+				.find('.dt-row, .grid-row, tbody tr')
+				.filter(function (i) {
+					return i === idx || $(this).attr('data-docname') === doc.name || $(this).attr('data-name') === doc.name;
+				})
+				.first();
+		}
+		
+		if (!$row || !$row.length) {
+			sprLog('Could not resolve row for item at index', idx, doc);
+			return;
+		}
+		
+		const $targets = sprCollectItemRowTargets(frm, doc, idx, $row, $wrap);
+		// Roll Production Results: Sticker GSM vs produced (field or computed from net/gross × width × length)
+		const sticker = sprStickerGsmFromDoc(doc);
+		const produced = sprEffectiveProducedGsm(doc, frm);
+		$targets.removeClass(baseClasses);
+		$targets.each(function () {
+			sprClearRowBg($(this));
+		});
+		if (sticker > 0 && produced > 0) {
+			const diff = Math.abs(produced - sticker);
+			let band = 3;
+			if (diff < 1) {
+				band = 0;
+			} else if (diff < 2) {
+				band = 1;
+			} else if (diff < 3) {
+				band = 2;
+			}
+			$targets.addClass(bandClasses[band]);
+			$targets.each(function () {
+				sprApplyGsmRowVisual($(this), band);
+			});
+		} else {
+			$targets.addClass('spr-gsm-pending');
+			$targets.each(function () {
+				sprApplyGsmRowVisual($(this), 'pending');
+			});
+		}
+	});
+	spr_apply_items_row_lock_ui(frm);
+	frm._spr_applying_row_styles = false;
+}
+
+
+// ===== TOTAL PRODUCED WEIGHT CALCULATION =====
+
+function spr_compute_total_produced_weight(frm) {
+	if (!frm || !frm.doc) {
+		return 0;
+	}
+	if (sprIsBag(frm)) {
+		const bundles = frm.doc.bundle_calculation || [];
+		let t = 0;
+		for (let i = 0; i < bundles.length; i++) {
+			t += flt(bundles[i].total_produced_bag_pcs);
+		}
+		return flt(t);
+	}
+	if (sprIsSheetCutting(frm)) {
+		const bundles = frm.doc.bundle_calculation || [];
+		let t = 0;
+		for (let i = 0; i < bundles.length; i++) {
+			t += flt(bundles[i].total_achieved_weight);
+		}
+		return spr_round_net_weight_kg(t);
+	}
+	const items = frm.doc.items || [];
+	let total = 0;
+	for (let i = 0; i < items.length; i++) {
+		total += spr_round_net_weight_kg(items[i].net_weight);
+	}
+	return spr_round_net_weight_kg(total);
+}
+
+function spr_sync_bag_pcs_headers(frm, opts) {
+	if (!frm || !frm.doc || !sprIsBag(frm)) {
+		return;
+	}
+	const settings = opts || {};
+	const bundles = frm.doc.bundle_calculation || [];
+	let achieved = 0;
+	bundles.forEach(function (br) {
+		achieved += flt(br.total_produced_bag_pcs);
+	});
+	achieved = flt(achieved);
+	if (frappe.meta.get_docfield('Shaft Production Run', 'custom_total_achieved_pcs')) {
+		const curAch = flt(frm.doc.custom_total_achieved_pcs);
+		if (Math.abs(curAch - achieved) > 0.5) {
+			if (settings.silent) {
+				frm.doc.custom_total_achieved_pcs = achieved;
+				frm.refresh_field('custom_total_achieved_pcs');
+			} else {
+				frm.set_value('custom_total_achieved_pcs', achieved);
+			}
+		}
+	}
+}
+
+function spr_sync_total_produced_weight(frm, opts) {
+	if (!frm || !frm.doc) {
+		return;
+	}
+	if (cint(frm.doc.docstatus) !== 0) {
+		return;
+	}
+	const settings = opts || {};
+	const calculated = spr_compute_total_produced_weight(frm);
+	const current = sprIsBag(frm) ? flt(frm.doc.total_produced_weight) : spr_round_net_weight_kg(frm.doc.total_produced_weight);
+	const tolerance = sprIsBag(frm) ? 0.5 : 0.001;
+
+	if (Math.abs(current - calculated) > tolerance) {
+		if (settings.silent) {
+			frm.doc.total_produced_weight = calculated;
+			if (frappe.meta.get_docfield('Shaft Production Run', 'custom_total_produced_weight')) {
+				frm.doc.custom_total_produced_weight = calculated;
+			}
+			frm.refresh_field('total_produced_weight');
+			if (frappe.meta.get_docfield('Shaft Production Run', 'custom_total_produced_weight')) {
+				frm.refresh_field('custom_total_produced_weight');
+			}
+		} else {
+			frm.set_value('total_produced_weight', calculated);
+			if (frappe.meta.get_docfield('Shaft Production Run', 'custom_total_produced_weight')) {
+				frm.set_value('custom_total_produced_weight', calculated);
+			}
+		}
+	}
+	if (sprIsBag(frm)) {
+		spr_sync_bag_pcs_headers(frm, settings);
+	}
+}
+

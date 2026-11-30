@@ -102,6 +102,10 @@
                 </tr>
               </tbody>
             </table>
+            <div class="tl-batch-summary-bar" v-if="batchOptions.length">
+              <span>No of rolls: <strong>{{ batchPickerTotals.count }}</strong> / {{ batchOptions.length }}</span>
+              <span>Total weight: <strong>{{ formatQty(batchPickerTotals.qty) }}</strong> / {{ formatQty(batchPickerTotals.totalQty) }} Kg</span>
+            </div>
             <p v-if="hasMissingPlanning" class="tl-block" style="color: #b45309; font-size: 12px; margin-top: 8px">
               Rows without a Planning Table link cannot be transferred. Link this SPR on the planning sheet first.
             </p>
@@ -157,9 +161,23 @@ const canSubmit = computed(() => {
   return batchOptions.value.some((b) => b.selected && b.planning_table_row && ltn(b.qty) > 0);
 });
 
+const batchPickerTotals = computed(() => {
+  const all = batchOptions.value;
+  const picked = all.filter((b) => b.selected && b.planning_table_row && ltn(b.qty) > 0);
+  return {
+    count: picked.length,
+    qty: picked.reduce((a, b) => a + ltn(b.qty), 0),
+    totalQty: all.reduce((a, b) => a + (ltn(b.available_qty) || ltn(b.qty)), 0),
+  };
+});
+
 function ltn(v) {
   const n = parseFloat(v);
   return Number.isFinite(n) ? n : 0;
+}
+
+function formatQty(q) {
+  return String(Math.round(ltn(q) * 1000) / 1000);
 }
 
 function close() {
@@ -308,5 +326,22 @@ onMounted(() => {
   width: 88px;
   text-align: right;
   padding: 4px 6px;
+}
+.tl-batch-summary-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px;
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #f0f9ff;
+  border: 1px solid #bae6fd;
+  font-size: 13px;
+  color: #0c4a6e;
+}
+.tl-batch-summary-bar strong {
+  font-weight: 700;
+  color: #0369a1;
 }
 </style>

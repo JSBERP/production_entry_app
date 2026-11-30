@@ -149,7 +149,16 @@ class Planningsheet(Document):
         super()._validate_links()
 
     def _recompute_line_units_from_width_and_color(self):
-        """Only white orders stay UNASSIGNED; other colors get machine unit from width (and resolved color)."""
+        """Fill blank units from color/width. Never reshuffle an already-assigned unit.
+
+        After planners (or Sync PP) set Unit 1–4 / a machine unit, desk save must not
+        overwrite it via width-waste heuristics (that was flipping UNIT 2 → UNIT 1 /
+        whites → UNASSIGNED after Production Plan submit).
+
+        Hard rule: only fill when the row unit is blank. Never replace a non-blank unit
+        with white→UNASSIGNED / width heuristics. If desk POSTs UNASSIGNED but DB still
+        has a concrete unit, restore the DB unit first.
+        """
         if cint(self.docstatus) != 0:
             return
         from production_entry.production_planning.scheduler_api import (
@@ -161,6 +170,9 @@ class Planningsheet(Document):
             _is_lamination_parent_process,
             _item_process_prefix,
             resolve_color_name_for_planning_row,
+            _submitted_production_plan_for_planning_row,
+            _row_order_sheet_raw,
+            _resolve_pp_by_sales_order_item,
         )
 
         linked_psi_names = set()
@@ -169,16 +181,89 @@ class Planningsheet(Document):
             if si:
                 linked_psi_names.add(si)
 
+        def _is_locked_concrete_unit(unit_val):
+            nu = normalize_planning_unit_for_select(unit_val)
+            if not nu or nu.upper() == "UNASSIGNED":
+                return False
+            # Unit 1–4 and dedicated process machines stay as assigned.
+            if nu in ("Unit 1", "Unit 2", "Unit 3", "Unit 4"):
+                return True
+            if nu in (
+                SLITTING_UNIT,
+                SLITTING_UNIT_VTP,
+                SLITTING_UNASSIGNED_UNIT,
+                LAMINATION_UNIT,
+                SHEET_CUTTING_UNIT,
+                PRINTED_BOPP_FILM_UNIT,
+            ):
+                return True
+            u = (nu or "").upper()
+            if "UNASSIGNED" in u:
+                return False
+            # Any other non-blank workstation name is treated as intentional.
+            return bool(nu)
+
+        def _restore_concrete_unit_from_db(row, table_key):
+            """If POST blanked/UNASSIGNed a row that still has a concrete DB unit, put it back."""
+            row_name = (getattr(row, "name", None) or "").strip()
+            if not row_name:
+                return
+            if _is_locked_concrete_unit(getattr(row, "unit", None)):
+                return
+            dt = "Planning Table" if table_key == "planned_items" else "Planning sheet Item"
+            try:
+                if not frappe.db.exists(dt, row_name):
+                    return
+                db_unit = frappe.db.get_value(dt, row_name, "unit")
+            except Exception:
+                return
+            if _is_locked_concrete_unit(db_unit):
+                row.unit = db_unit
+
         for table_key in ("items", "planned_items"):
             for row in self.get(table_key) or []:
                 item_code = str(getattr(row, "item_code", None) or "").strip()
+                # Desk may POST UNASSIGNED while DB still holds Unit N — restore before any heuristic.
+                _restore_concrete_unit_from_db(row, table_key)
                 if item_code.upper().startswith("PB-"):
-                    row.unit = PRINTED_BOPP_FILM_UNIT
+                    # Only force PB unit when blank; never clobber an intentional machine/unit.
+                    if not _is_locked_concrete_unit(getattr(row, "unit", None)):
+                        row.unit = PRINTED_BOPP_FILM_UNIT
                     continue
                 if LAMINATION_FLOW_ENABLED and _is_lamination_parent_process(item_code):
-                    row.unit = LAMINATION_UNIT
+                    if not _is_locked_concrete_unit(getattr(row, "unit", None)):
+                        row.unit = LAMINATION_UNIT
                     continue
-                if getattr(row, "planned_date", None) and str(row.planned_date).strip():
+                # Never overwrite unit when a submitted Production Plan is linked
+                # (Order Sheet, or Sales Order Item → PP).
+                try:
+                    row_name = (getattr(row, "name", None) or "").strip()
+                    dt = "Planning Table" if table_key == "planned_items" else "Planning sheet Item"
+                    fallback = _row_order_sheet_raw(row)
+                    soi = (
+                        getattr(row, "sales_order_item", None)
+                        or getattr(row, "so_item", None)
+                        or ""
+                    )
+                    soi = str(soi or "").strip()
+                    if not fallback and soi:
+                        fallback = _resolve_pp_by_sales_order_item(soi) or ""
+                    if row_name and _submitted_production_plan_for_planning_row(
+                        row_name, dt, fallback_pp=fallback
+                    ):
+                        continue
+                    if fallback and cint(frappe.db.get_value("Production Plan", fallback, "docstatus") or 0) == 1:
+                        continue
+                except Exception:
+                    pass
+                # Keep an already-assigned concrete unit (do not reshuffle on every save).
+                if _is_locked_concrete_unit(getattr(row, "unit", None)):
+                    continue
+                # Any non-blank raw unit (after restore) stays — only fill true blanks.
+                raw_unit = str(getattr(row, "unit", None) or "").strip()
+                if raw_unit and normalize_planning_unit_for_select(raw_unit) != "UNASSIGNED":
+                    continue
+                if raw_unit and raw_unit.upper() != "UNASSIGNED":
                     continue
                 # Board row drives unit for linked legacy line — do not overwrite Planning sheet Item from width.
                 if table_key == "items":
@@ -212,6 +297,7 @@ class Planningsheet(Document):
                 if process_prefix == "251":
                     row.unit = SHEET_CUTTING_UNIT
                     continue
+                # Blank / UNASSIGNED only — never overwrite a planner/PP unit.
                 row.unit = compute_default_production_unit(color, width, getattr(row, "item_code", None))
 
     def _sync_linked_planning_units(self):
@@ -292,6 +378,19 @@ class Planningsheet(Document):
             nu = normalize_planning_unit_for_select(getattr(leg, "unit", None))
             bu = normalize_planning_unit_for_select(getattr(pr, "unit", None))
             if nu == bu:
+                continue
+
+            def _concrete(u):
+                if not u or str(u).upper() == "UNASSIGNED" or "UNASSIGNED" in str(u).upper():
+                    return False
+                return True
+
+            # Never spread UNASSIGNED onto a concrete Unit 1–4 / machine unit.
+            if _concrete(nu) and not _concrete(bu):
+                pr.unit = nu
+                continue
+            if _concrete(bu) and not _concrete(nu):
+                leg.unit = bu
                 continue
 
             pr_name = (getattr(pr, "name", None) or "").strip()
@@ -470,8 +569,94 @@ class Planningsheet(Document):
                 if dn and hasattr(row, "custom_design_name") and not str(getattr(row, "custom_design_name", "") or "").strip():
                     row.custom_design_name = dn
 
+    def _block_unit_change_after_submitted_production_plan(self):
+        """Desk unit edits must not diverge from a submitted Production Plan."""
+        prev = self.get_doc_before_save()
+        if not prev:
+            return
+        from production_entry.production_planning.scheduler_api import (
+            _row_order_sheet_raw,
+            _throw_if_submitted_pp_blocks_unit_change,
+        )
+
+        prev_units = {}
+        prev_order_sheets = {}
+        for key in ("planned_items", "items"):
+            for row in prev.get(key) or []:
+                row_name = (getattr(row, "name", None) or "").strip()
+                if row_name:
+                    prev_units[(key, row_name)] = getattr(row, "unit", None)
+                    prev_order_sheets[(key, row_name)] = _row_order_sheet_raw(row)
+        for key in ("planned_items", "items"):
+            for row in self.get(key) or []:
+                row_name = (getattr(row, "name", None) or "").strip()
+                old_unit = prev_units.get((key, row_name))
+                if not row_name or old_unit is None:
+                    continue
+                _throw_if_submitted_pp_blocks_unit_change(
+                    row,
+                    getattr(row, "unit", None),
+                    old_unit=old_unit,
+                    fallback_pp=prev_order_sheets.get((key, row_name)) or _row_order_sheet_raw(row),
+                )
+
+    def _preserve_order_sheet_when_pp_submitted(self):
+        """Never clear/change Order Sheet once the linked Production Plan is submitted.
+
+        Restores the previous value (silent restore) so a blank POST cannot unlock unit moves.
+        """
+        prev = self.get_doc_before_save()
+        if not prev:
+            return
+        from production_entry.production_planning.scheduler_api import (
+            _order_sheet_fields_for_doctype,
+            _pick_valid_pp_id,
+            _row_order_sheet_raw,
+        )
+
+        prev_by_key = {}
+        for key in ("planned_items", "items"):
+            for row in prev.get(key) or []:
+                row_name = (getattr(row, "name", None) or "").strip()
+                if row_name:
+                    prev_by_key[(key, row_name)] = row
+
+        for key, doctype in (("planned_items", "Planning Table"), ("items", "Planning sheet Item")):
+            fields = _order_sheet_fields_for_doctype(doctype)
+            if not fields:
+                continue
+            for row in self.get(key) or []:
+                row_name = (getattr(row, "name", None) or "").strip()
+                if not row_name:
+                    continue
+                prev_row = prev_by_key.get((key, row_name))
+                if not prev_row:
+                    continue
+                prev_raw = _row_order_sheet_raw(prev_row)
+                prev_pp = _pick_valid_pp_id(prev_raw)
+                if not prev_pp:
+                    continue
+                if cint(frappe.db.get_value("Production Plan", prev_pp, "docstatus") or 0) != 1:
+                    continue
+                new_raw = _row_order_sheet_raw(row)
+                new_pp = _pick_valid_pp_id(new_raw)
+                # Cleared or swapped away from the submitted PP → restore previous stamps.
+                if not new_raw or (new_pp and new_pp != prev_pp) or (new_raw and not new_pp and new_raw != prev_raw):
+                    for fieldname in fields:
+                        if hasattr(row, fieldname) and hasattr(prev_row, fieldname):
+                            setattr(row, fieldname, getattr(prev_row, fieldname))
+                    frappe.msgprint(
+                        _(
+                            "Order Sheet for Production Plan {0} is submitted and cannot be cleared or changed."
+                        ).format(prev_pp),
+                        indicator="orange",
+                        alert=True,
+                    )
+
     def validate(self):
         """Validate planning sheet before saving"""
+        self._preserve_order_sheet_when_pp_submitted()
+        self._block_unit_change_after_submitted_production_plan()
         if cint(self.docstatus) == 1:
             from production_entry.production_planning.board_access import _is_privileged_user
 
@@ -482,9 +667,12 @@ class Planningsheet(Document):
                 )
             self._enforce_admin_submitted_board_unit_only_edit()
             self._sync_linked_planning_units()
+            self._block_unit_change_after_submitted_production_plan()
             self._sync_submitted_board_units_to_legacy()
             return
         self._sync_linked_planning_units()
+        # Re-check after dual-table sync — sync can flip unit after the first guard.
+        self._block_unit_change_after_submitted_production_plan()
         self._sync_linked_planned_dates()
         try:
             from production_entry.production_planning.scheduler_api import (
@@ -497,6 +685,7 @@ class Planningsheet(Document):
         self.validate_items()
         self.calculate_totals()
         self.parse_item_details()
+        self._normalize_quality_color_label_case()
         self._enrich_rows_from_item_codes()
         self._sync_line_plan_codes()
         self._recompute_printed_bopp_total_colours_on_child_rows()
@@ -1109,6 +1298,22 @@ class Planningsheet(Document):
                     item.quality = quality
                 if color:
                     item.color = color
+                if hasattr(item, "custom_quality") and getattr(item, "custom_quality", None):
+                    item.custom_quality = to_planning_label_case(item.custom_quality)
+
+    def _normalize_quality_color_label_case(self):
+        """Show Quality/Color in title case on Planning Sheet (rules still match via .upper())."""
+        for table_key in ("planned_items", "items"):
+            for item in self.get(table_key) or []:
+                for fn in ("quality", "custom_quality", "color", "colour"):
+                    if not hasattr(item, fn):
+                        continue
+                    cur = str(getattr(item, fn, None) or "").strip()
+                    if not cur:
+                        continue
+                    nxt = to_planning_label_case(cur)
+                    if nxt and nxt != cur:
+                        setattr(item, fn, nxt)
     
     def allocate_unit_to_sheet(self):
         """Allocate unit based on quality, GSM and capacity"""
@@ -1249,7 +1454,7 @@ def _quality_name_by_code(q_code: str) -> str:
         "R": "DELUXE MIX",
     }
     if len(q_code) == 1 and q_code.upper() in _HARDCODED_QUALITY:
-        return _HARDCODED_QUALITY[q_code.upper()]
+        return to_planning_label_case(_HARDCODED_QUALITY[q_code.upper()])
 
     if not frappe.db.exists("DocType", "Quality Master"):
         return ""
@@ -1260,7 +1465,7 @@ def _quality_name_by_code(q_code: str) -> str:
             if frappe.db.exists("Quality Master", cand):
                 master_name = frappe.db.get_value("Quality Master", cand, "name")
                 if master_name:
-                    return str(master_name).strip()
+                    return to_planning_label_case(str(master_name).strip())
         except Exception:
             pass
         for fn in code_fields:
@@ -1269,7 +1474,7 @@ def _quality_name_by_code(q_code: str) -> str:
                     continue
                 master_name = frappe.db.get_value("Quality Master", {fn: cand}, "name")
                 if master_name:
-                    return str(master_name).strip()
+                    return to_planning_label_case(str(master_name).strip())
             except Exception:
                 continue
 
@@ -1306,15 +1511,17 @@ def _color_name_by_code(c_code: str) -> str:
                 as_dict=True,
             )
             if row:
-                return str(
-                    row.get("colour_name")
-                    or row.get("custom_colour_name")
-                    or row.get("color_name")
-                    or row.get("colour")
-                    or row.get("color")
-                    or row.get("name")
-                    or ""
-                ).strip().upper()
+                return to_planning_label_case(
+                    str(
+                        row.get("colour_name")
+                        or row.get("custom_colour_name")
+                        or row.get("color_name")
+                        or row.get("colour")
+                        or row.get("color")
+                        or row.get("name")
+                        or ""
+                    ).strip()
+                )
         except Exception:
             continue
     # Fallback: compare normalized tokens to support messy code formats.
@@ -1333,10 +1540,34 @@ def _color_name_by_code(c_code: str) -> str:
                 for ncol in ("colour_name", "custom_colour_name", "color_name", "colour", "color", "name"):
                     v = str(rr.get(ncol) or "").strip()
                     if v:
-                        return v.upper()
+                        return to_planning_label_case(v)
     except Exception:
         pass
     return ""
+
+
+def to_planning_label_case(value: str) -> str:
+    """Title-case Quality/Color for Planning Sheet display.
+
+    Matching/rules still use ``.upper()`` internally — this only affects what is stored/shown.
+    """
+    s = str(value or "").strip()
+    if not s:
+        return ""
+    # Preserve intentional mixed-case master names.
+    if any(c.islower() for c in s):
+        return s
+    parts = []
+    for word in s.split():
+        if word in {"-", "/", "&"}:
+            parts.append(word)
+            continue
+        # Keep numeric tokens like 4.0 / 13.0 readable; title alpha+digit blends (e.g. 1.0).
+        if any(ch.isalpha() for ch in word):
+            parts.append(word[:1].upper() + word[1:].lower())
+        else:
+            parts.append(word)
+    return " ".join(parts)
 
 
 def extract_quality_and_color(item_name, item_code=None):
@@ -1384,7 +1615,7 @@ def extract_quality_and_color(item_name, item_code=None):
                 color = col
                 break
     
-    return (quality or "").strip().upper(), (color or "").strip().upper()
+    return to_planning_label_case(quality), to_planning_label_case(color)
 
 
 def get_unit_daily_capacity(unit_name):

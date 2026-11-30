@@ -1,13 +1,73 @@
 // ===== CUSTOM PRINT STICKER FLOW =====
 
 // Overwrite the print button behavior
+/* v20261114-lam-gsm — overrides scheduler.bundle.js inlined sticker print */
 frappe.generate_sticker_flow = function (row_name, frm) {
     var f = frm || cur_frm;
+    // Drop stale Label Template field flags (e.g. missing show_job_work_type from older boot).
+    _label_template_spec_cache = {};
+    if (f && f.doc) {
+        f.doc._label_template = null;
+    }
     var row = (locals['Shaft Production Run Item'] || {})[row_name] || (f.doc.items || []).find(function (r) { return r.name === row_name; }) || (f.doc.roll_wise_entry || []).find(function (r) { return r.name === row_name; });
     if (!row) return;
-    // Use the SPR child row — do not call frappe.client.get_value (operators lack Item / child DocPerm).
-    trigger_print_with_details(row_name, String(row.item_name || "").trim(), f);
+    var go = function () {
+        trigger_print_with_details(row_name, String(row.item_name || "").trim(), f);
+    };
+    // Lamination SPR / 107 items: always resolve formatted GSM from server before print.
+    // (Desk locals / cached doctype_js can miss fabric+lam+BOPP and print plain "95".)
+    var unit = String(((f.doc || {}).custom_unit || (f.doc || {}).unit || "")).toUpperCase();
+    var ic = String(row.item_code || "").toUpperCase();
+    var isLam =
+        cint((f.doc || {}).custom_is_lamination) ||
+        unit.indexOf("LAMINATION") >= 0 ||
+        ic.indexOf("-107") >= 0 ||
+        ic.indexOf("-104") >= 0 ||
+        /^107\d/.test(ic.replace(/\s+/g, "")) ||
+        /^104\d/.test(ic.replace(/\s+/g, "")) ||
+        (typeof spr_is_lamination_label_row === "function" && spr_is_lamination_label_row(row, f));
+    if (isLam) {
+        frappe.call({
+            method:
+                "production_entry.production_planning.doctype.shaft_production_run.shaft_production_run.resolve_lamination_gsm_parts_for_label",
+            args: {
+                item_code: row.item_code || "",
+                item_name: row.item_name || "",
+                total_gsm: cint(row.gsm) || 0,
+                row_name: row_name,
+            },
+            callback: function (res) {
+                var p = (res && res.message) || {};
+                if (cint(p.fabric_gsm)) {
+                    row.custom_fabric_gsm = cint(p.fabric_gsm);
+                    row.fabric_gsm = cint(p.fabric_gsm);
+                }
+                if (cint(p.lam_gsm)) {
+                    row.custom_lam_gsm = cint(p.lam_gsm);
+                    row.lam_gsm = cint(p.lam_gsm);
+                }
+                if (cint(p.bopp_gsm)) {
+                    row.custom_bopp_gsm = cint(p.bopp_gsm);
+                    row.bopp_gsm = cint(p.bopp_gsm);
+                }
+                if (cint(p.total_gsm)) row.gsm = cint(p.total_gsm);
+                // Server-authored string — print path must use this, not plain Int gsm.
+                if (p.formatted_gsm) {
+                    row._lamination_gsm_label = String(p.formatted_gsm);
+                }
+                go();
+            },
+            error: function () {
+                go();
+            },
+        });
+        return;
+    }
+    go();
 };
+frappe.generate_sticker_flow.__peJwtVer = "20261128bundle3";
+// Keep a stable handle — SPR Client Script "label format" used to overwrite generate_sticker_flow.
+window.__pe_app_generate_sticker_flow = frappe.generate_sticker_flow;
 
 /** Scandinavian 6x4: skip "Select Fields to Print" and open label directly. */
 function is_scandinavian_skip_custom_dialog(row, frm) {
@@ -29,14 +89,23 @@ function is_scandinavian_skip_custom_dialog(row, frm) {
 }
 
 var _label_template_spec_cache = {};
+var _LABEL_TEMPLATE_SPEC_VER = "20261124move2";
 
 function resolve_label_template_spec(raw_label, doc, callback) {
-    if (doc && doc._label_template && doc._label_template.from_template) {
+    if (
+        doc &&
+        doc._label_template &&
+        doc._label_template.from_template &&
+        doc._label_template._pe_ver === _LABEL_TEMPLATE_SPEC_VER
+    ) {
         callback(doc._label_template);
         return;
     }
-    var key = String(raw_label || "").trim();
-    if (!key) {
+    if (doc) {
+        doc._label_template = null;
+    }
+    var key = String(raw_label || "").trim() + "|" + _LABEL_TEMPLATE_SPEC_VER;
+    if (!String(raw_label || "").trim()) {
         callback(null);
         return;
     }
@@ -46,10 +115,11 @@ function resolve_label_template_spec(raw_label, doc, callback) {
     }
     frappe.call({
         method: "production_entry.production_planning.unified_production_entry_api.get_label_template_print_spec",
-        args: { name: key },
+        args: { name: String(raw_label || "").trim() },
         callback: function (r) {
             var spec = r && r.message && r.message.from_template ? r.message : null;
             if (spec) {
+                spec._pe_ver = _LABEL_TEMPLATE_SPEC_VER;
                 _label_template_spec_cache[key] = spec;
                 if (doc) {
                     doc._label_template = spec;
@@ -71,6 +141,154 @@ function trigger_print_with_details(row_name, item_name, frm) {
     });
 }
 
+/** True for BOPP / lamination FG rows (legacy helpers). Design is NEVER written into COLOR —
+ *  it only appears as its own line when Label Template "Design Code & Name" is checked. */
+function spr_is_bopp_lamination_row(row, frm) {
+    var ic = String((row && row.item_code) || "").toUpperCase().replace(/\s+/g, "");
+    if (ic.indexOf("-105") >= 0 || /^105\d/.test(ic) || /^[A-Z0-9]+-105/.test(ic)) return false;
+    if (ic.indexOf("-106") >= 0 || /^106\d/.test(ic) || /^[A-Z0-9]+-106/.test(ic)) return false;
+    if (ic.indexOf("-107") >= 0) return true;
+    if (/^107[A-Z0-9]/.test(ic)) return true;
+    if (/^[A-Z0-9]+-107/.test(ic)) return true;
+    if (frm && frm.doc && cint(frm.doc.custom_is_lamination)) return true;
+    var unit = String(
+        (frm && frm.doc && (frm.doc.custom_unit || frm.doc.unit)) ||
+            (row && row.custom_unit) ||
+            ""
+    ).toUpperCase();
+    if (unit.indexOf("LAMINATION") >= 0) return true;
+    return false;
+}
+
+function spr_label_show_design(fields) {
+    return !!(lt_flag(fields, "show_design_code_and_name") || lt_flag(fields, "design_code_and_name"));
+}
+
+/** Lamination PE / SPR only — used to expand GSM as "90 ( 60 + 20 )". */
+function spr_is_lamination_label_row(row, frm) {
+    var doc = (frm && frm.doc) || {};
+    if (cint(doc.custom_is_lamination)) return true;
+    var unit = String(doc.custom_unit || doc.unit || (row && row.custom_unit) || "").toUpperCase();
+    if (unit.indexOf("LAMINATION") >= 0) return true;
+    var ic = String((row && row.item_code) || "").toUpperCase().replace(/\s+/g, "");
+    // Process prefixes 104 (lam) / 107 (BOPP lam) on FG item codes
+    if (/^104\d/.test(ic) || ic.indexOf("-104") >= 0) return true;
+    if (/^107\d/.test(ic) || ic.indexOf("-107") >= 0) return true;
+    if (/^[A-Z0-9]+-107/.test(ic)) return true;
+    // SPI fabric+lam split alone is NOT enough — plain GSM rows can carry those
+    // fields after Create SPR / PE grid copy. Require unit or 104/107 process.
+    return false;
+}
+
+function spr_parse_fabric_gsm_from_item(itemName, itemCode) {
+    var src = String(itemName || itemCode || "");
+    // "F-70", "F - 70", "F 70", or "90 ( F 70 + L 20 )"
+    var m =
+        src.match(/\bF\s*[-–]?\s*(\d+)\b/i) ||
+        src.match(/\(\s*F\s*[-–]?\s*(\d+)\s*\+/i);
+    return m ? cint(m[1]) : 0;
+}
+
+var _LAM_GSM_SUFFIX_MAP = { A: 10, B: 12, B1: 13, C: 15, D: 20, E: 30, F: 13 };
+
+function spr_parse_lam_gsm_from_item(itemName, itemCode) {
+    var name = String(itemName || "");
+    // "L-20 GSM", "L 20 GSM", "L- 20 GSM", or "( F 70 + L 20 )"
+    var m =
+        name.match(/\bL\s*[-–]?\s*(\d+)\s*GSM\b/i) ||
+        name.match(/\+\s*L\s*[-–]?\s*(\d+)\s*\)/i) ||
+        name.match(/\bL\s*[-–]?\s*(\d+)\b/i);
+    if (m) return cint(m[1]);
+    var code = String(itemCode || "").trim().toUpperCase();
+    if (code) {
+        var parts = code.split("-");
+        if (parts.length >= 2) {
+            var suffix = parts[parts.length - 1].trim();
+            if (_LAM_GSM_SUFFIX_MAP[suffix] != null) return cint(_LAM_GSM_SUFFIX_MAP[suffix]);
+        }
+    }
+    return 0;
+}
+
+/** Parse "90 ( F 70 + L 20 )" / "90 ( F 70 + B 15 + L 20 )" from item name. */
+function spr_parse_combined_gsm_breakdown(itemName) {
+    var src = String(itemName || "");
+    var m = src.match(
+        /(\d+)\s*\(\s*F\s*[-–]?\s*(\d+)(?:\s*\+\s*B(?:OPP)?\s*[-–]?\s*(\d+))?\s*\+\s*L\s*[-–]?\s*(\d+)\s*\)/i
+    );
+    if (!m) return null;
+    return {
+        total: cint(m[1]),
+        fabric: cint(m[2]),
+        bopp: cint(m[3] || 0),
+        lam: cint(m[4]),
+    };
+}
+
+/**
+ * Lamination label GSM: "90 ( 70 + 20 )" = total ( fabric + lam ).
+ * With BOPP: "95 ( 60 + 20 + 15 )" = total ( fabric + lam + BOPP ).
+ * Non-lamination rows keep the plain total.
+ */
+function spr_format_lamination_gsm_label(row, frm, fallbackGsm) {
+    var plain = String(fallbackGsm != null && fallbackGsm !== "" ? fallbackGsm : (row && row.gsm) || "").trim();
+    // If fallback is already expanded ("95 ( 60 + 20 + 15 )"), keep it.
+    if (/\(\s*\d+\s*\+/.test(plain)) return plain;
+    if (!spr_is_lamination_label_row(row, frm)) return plain;
+    var breakdown = spr_parse_combined_gsm_breakdown(row && row.item_name);
+    var fabric = cint((row && (row.custom_fabric_gsm || row.fabric_gsm)) || 0);
+    var lam = cint((row && (row.custom_lam_gsm || row.lam_gsm || row.lamination_gsm)) || 0);
+    var bopp = cint((row && (row.custom_bopp_gsm || row.bopp_gsm)) || 0);
+    if (breakdown) {
+        if (fabric <= 0) fabric = breakdown.fabric;
+        if (lam <= 0) lam = breakdown.lam;
+        if (bopp <= 0) bopp = breakdown.bopp;
+    }
+    if (fabric <= 0) {
+        fabric = spr_parse_fabric_gsm_from_item(row && row.item_name, row && row.item_code);
+    }
+    if (lam <= 0) {
+        lam = spr_parse_lam_gsm_from_item(row && row.item_name, row && row.item_code);
+    }
+    var total = cint(plain) || cint((row && row.gsm) || 0) || (breakdown && breakdown.total) || 0;
+    // Chart total is finished GSM; derive fabric when lam (and optional BOPP) are known.
+    if (fabric <= 0 && total > 0 && lam > 0) {
+        var rem = total - lam - (bopp > 0 ? bopp : 0);
+        if (rem > 0) fabric = rem;
+    }
+    var partsSum = fabric + lam + bopp;
+    if (total <= 0) total = partsSum;
+    // Order matches shop talk: fabric + lam + BOPP → "60 + 20 + 15"
+    var parts = [];
+    if (fabric > 0) parts.push(String(fabric));
+    if (lam > 0) parts.push(String(lam));
+    if (bopp > 0) parts.push(String(bopp));
+    if (!total || parts.length < 2) return plain || (total ? String(total) : "");
+    return String(total) + " ( " + parts.join(" + ") + " )";
+}
+frappe.spr_format_lamination_gsm_label = spr_format_lamination_gsm_label;
+
+function spr_label_design_pair(row, frm) {
+    var code = String(
+        (row && (row.custom_design_code || row.design_code)) ||
+            (frm && frm.doc && frm.doc.custom_design_code) ||
+            ""
+    ).trim();
+    var name = String(
+        (row && (row.custom_design_name || row.design_name)) ||
+            (frm && frm.doc && frm.doc.custom_design_name) ||
+            ""
+    ).trim();
+    // Same format as Label Template preview: "D-101 - FLORAL PRINT"
+    if (code && name) return code + " - " + name;
+    return code || name || "";
+}
+
+/** Always fabric / item colour — never design. Design uses its own label line. */
+function spr_label_color_value(row, details, frm) {
+    return (row && row.color) || (details && details.color) || "";
+}
+
 function continue_print_with_details(row_name, item_name, frm, spec) {
     var doc = frm.doc;
     var raw_label = ((spec && spec.name) || (doc && doc.custom_label) || "Default");
@@ -79,8 +297,10 @@ function continue_print_with_details(row_name, item_name, frm, spec) {
     if (!row) return;
 
     var details = extract_details_enhanced(item_name, row.item_code);
-    var final_gsm = row.gsm || details.gsm || "";
-    var final_color = row.color || details.color || "";
+    var final_gsm =
+        String(row._lamination_gsm_label || "").trim() ||
+        spr_format_lamination_gsm_label(row, frm, row.gsm || details.gsm || "");
+    var final_color = spr_label_color_value(row, details, frm);
     var final_quality = row.quality || details.quality || "";
     var template_fields = spec && spec.fields ? spec.fields : null;
     var is_template = !!(spec && spec.from_template);
@@ -155,6 +375,7 @@ function lt_signature_box(caption, above) {
 
 function lt_print_type(spec) {
     var bt = String((spec && (spec.base_template || spec.label_name || spec.name)) || "default").trim().toLowerCase();
+    if (bt.indexOf("pp fabric") !== -1 || bt.indexOf("polypropylene") !== -1 || bt.indexOf("fabric/netting") !== -1 || bt.indexOf("fabric / netting") !== -1 || bt.indexOf("raha") !== -1) return "pp_fabric";
     if (bt.indexOf("reliance") !== -1 || bt.indexOf("relience") !== -1) return "reliance";
     if (bt.indexOf("perfect") !== -1) return "perfect";
     if (bt.indexOf("plain cc") !== -1) return "plain_cc";
@@ -166,108 +387,496 @@ function lt_print_type(spec) {
 
 function lt_print_css(size, totalLines) {
     totalLines = totalLines || 6;
-    var density = totalLines / size.h;
-    var fontBody = "14px";
-    var paddingTd = "0px 2px";
-    var fontCompany = "24px";
-    var fontEmail = "13px";
-    var fontCust = "15px";
-    var fontQuality = "17px";
-    var fontFooter = "15px";
-    if (density >= 5) {
-        fontBody = "9px"; fontCompany = "14px"; fontEmail = "9px"; fontCust = "11px"; fontQuality = "12px"; fontFooter = "11px";
-    } else if (density >= 4) {
-        fontBody = "11px"; fontCompany = "16px"; fontEmail = "10px"; fontCust = "12px"; fontQuality = "13px"; fontFooter = "12px";
-    } else if (density >= 3) {
-        fontBody = "14px"; paddingTd = "4px 2px"; fontCompany = "22px"; fontEmail = "12px"; fontCust = "14px"; fontQuality = "16px"; fontFooter = "14px";
-    } else if (density >= 2.5) {
-        fontBody = "13px"; paddingTd = "3px 2px"; fontCompany = "22px"; fontEmail = "12px"; fontCust = "14px"; fontQuality = "15px"; fontFooter = "14px";
+    var density = totalLines / (size.h || 4);
+    // Keep the classic 4x4 look: even body rows, batch above barcode, signatures at bottom.
+    // With Job Work Type (~1 extra line) only nudge fonts down slightly — no huge empty gap.
+    var fontBody = "13px";
+    var paddingTd = "2px 2px";
+    var fontCompany = "22px";
+    var fontEmail = "12px";
+    var fontCust = "14px";
+    var fontQuality = "15px";
+    var fontFooter = "14px";
+    var fontProcess = "16px";
+    var padBox = "8px 14px 6px 14px";
+    var sigH = "20px";
+    var sigFont = "10px";
+    var headerMb = "4px";
+    var batchMb = "6px";
+    if (density >= 4.2) {
+        fontBody = "12px"; paddingTd = "1px 2px"; fontCompany = "20px"; fontEmail = "11px";
+        fontCust = "13px"; fontQuality = "14px"; fontFooter = "13px"; fontProcess = "15px";
+        padBox = "7px 12px 5px 12px"; sigH = "16px"; sigFont = "9px"; headerMb = "3px"; batchMb = "5px";
+    }
+    if (density >= 4.8) {
+        fontBody = "11px"; paddingTd = "1px 2px"; fontCompany = "18px"; fontEmail = "10px";
+        fontCust = "12px"; fontQuality = "13px"; fontFooter = "12px"; fontProcess = "14px";
+        padBox = "6px 12px 4px 12px"; sigH = "14px"; sigFont = "9px"; headerMb = "2px"; batchMb = "4px";
     }
     return [
         "body { font-family: Arial, sans-serif; margin: 0; padding: 0; background: #f5f5f5; color: #000; }",
         ".btn-panel { padding: 10px; background: #f5f5f5; text-align: center; }",
         ".btn-panel button { padding: 10px 20px; margin: 0 5px; font-weight: bold; cursor: pointer; }",
         ".label-container { line-height: 1.1; width: " + size.w + "in; height: " + size.h + "in; margin: 12px auto;",
-        "  background: white; border: 2px solid #000; box-sizing: border-box; padding: 10px 15px;",
+        "  background: white; border: 2px solid #000; box-sizing: border-box; padding: " + padBox + ";",
         "  display: flex; flex-direction: column; justify-content: space-between; overflow: hidden; }",
         ".label-container * { box-sizing: border-box; }",
-        ".header { text-align: center; margin-bottom: 6px; flex-shrink: 0; }",
+        ".header { text-align: center; margin-bottom: " + headerMb + "; flex-shrink: 0; }",
         ".company { font-family: 'Times New Roman', Times, serif; font-size: " + fontCompany + "; font-weight: 900; letter-spacing: 0.5px; margin: 0 0 1px 0; }",
-        ".process-name { font-size: 18px; font-weight: 900; margin: 0 0 1px 0; text-transform: uppercase; }",
+        ".process-name { font-size: " + fontProcess + "; font-weight: 900; margin: 0 0 1px 0; text-transform: uppercase; }",
         ".email { font-size: " + fontEmail + "; font-weight: 900; margin: 0 0 1px 0; }",
         ".customer-name { font-size: " + fontCust + "; font-weight: 900; margin: 0 0 1px 0; text-transform: uppercase; }",
-        ".quality { font-size: " + fontQuality + "; font-weight: 900; text-transform: uppercase; margin: 3px 0 0 0; }",
-        ".body-table { flex: 1; display: flex; align-items: stretch; padding: 3px 0; min-height: 0; }",
-        ".body-table table { width: 100%; height: 100%; border-collapse: collapse; margin: 0; }",
-        ".body-table td { padding: " + paddingTd + "; border: none; vertical-align: middle; line-height: 1.1; }",
-        ".label { width: 39%; font-size: " + fontBody + "; font-weight: 900; text-align: left; padding-left: 5px; text-transform: uppercase; white-space: nowrap; }",
-        ".colon { width: 4%; text-align: center; font-weight: 900; font-size: " + fontBody + "; }",
-        ".value { width: 57%; font-size: " + fontBody + "; font-weight: 900; text-align: left; padding-left: 8px; text-transform: uppercase; }",
-        ".bottom-block { flex-shrink: 0; width: 100%; }",
-        ".footer-row { text-align: center; font-size: " + fontFooter + "; font-weight: 900; margin: 0 0 3px 0; white-space: nowrap; text-transform: uppercase; }",
-        ".barcode-section { text-align: center; padding: " + (density >= 4 ? "1px" : "2px") + " 0 2px 0; margin: 0; overflow: visible; }",
-        "#barcode { max-width: 95%; height: auto; display: inline-block; margin: 0; overflow: visible; }",
-        ".signatures-row { display: flex; justify-content: space-around; align-items: flex-end; padding-top: 4px; padding-bottom: 2px; }",
+        ".quality { font-size: " + fontQuality + "; font-weight: 900; text-transform: uppercase; margin: 2px 0 0 0; }",
+        ".body-table { flex: 1 1 auto; display: flex; align-items: stretch; padding: 2px 0; min-height: 0; overflow: hidden; }",
+        ".body-table table { width: 100%; height: 100%; border-collapse: collapse; table-layout: fixed; margin: 0; }",
+        ".body-table td { padding: " + paddingTd + "; border: none; vertical-align: middle; line-height: 1.15; }",
+        ".label { width: 40%; font-size: " + fontBody + "; font-weight: 900; text-align: left; padding-left: 5px; text-transform: uppercase; white-space: nowrap; }",
+        ".colon { width: 5%; text-align: center; font-weight: 900; font-size: " + fontBody + "; }",
+        ".value { width: 55%; font-size: " + fontBody + "; font-weight: 900; text-align: left; padding-left: 6px; text-transform: uppercase; white-space: nowrap; overflow: hidden; text-overflow: clip; }",
+        ".value.gsm-breakdown { font-size: " + (density >= 4.5 ? "10px" : "11px") + "; letter-spacing: -0.2px; }",
+        ".bottom-block { flex: 0 0 auto; width: 100%; padding-top: 2px; }",
+        ".footer-row { text-align: center; font-size: " + fontFooter + "; font-weight: 900; margin: 0 0 " + batchMb + " 0; white-space: nowrap; text-transform: uppercase; }",
+        ".barcode-section { text-align: center; padding: 0; margin: 0 0 2px 0; overflow: visible; line-height: 1; }",
+        "#barcode { max-width: 92%; height: auto; display: inline-block; margin: 0; }",
+        ".signatures-row { display: flex; justify-content: space-around; align-items: flex-end; padding-top: 4px; padding-bottom: 1px; }",
         ".sig-col { width: 40%; text-align: center; }",
-        ".sig-operator { font-size: 11px; font-weight: 400; line-height: 1.1; margin-bottom: 2px; }",
-        ".sig-sign { height: 28px; }",
-        ".sig-box { font-size: 10px; font-weight: 900; text-align: center; border-top: 1px solid #000; padding-top: 3px; }",
+        ".sig-operator { font-size: " + sigFont + "; font-weight: 400; line-height: 1.1; margin-bottom: 2px; }",
+        ".sig-sign { height: " + sigH + "; }",
+        ".sig-box { font-size: " + sigFont + "; font-weight: 900; text-align: center; border-top: 1px solid #000; padding-top: 2px; }",
         "@media print { .btn-panel { display: none !important; } @page { size: " + size.w + "in " + size.h + "in; margin: 0; } body { margin: 0; background: #fff; } .label-container { margin: 0; } }"
     ].join("\n");
+}
+
+/** Export-style PP fabric / netting label (matches POLYPROPYLENE FABRIC/ NETTING sample). */
+function pp_fabric_width_cm(row, details) {
+    var inch = parseFloat((row && (row.width_inch || row.custom_width_inch)) || (details && details.width_inch) || 0) || 0;
+    if (inch > 0) return Math.round(inch * 2.54);
+    var code = String((row && row.item_code) || "");
+    if (code.length >= 4 && /^\d+$/.test(code.slice(-4))) {
+        var mm = parseFloat(code.slice(-4)) || 0;
+        if (mm > 0) return Math.round(mm / 10);
+    }
+    return "";
+}
+
+/** Exposed for GSM / spr_label — do not rely only on generate_sticker_flow override. */
+frappe.print_pp_fabric_netting_label = function (row, frm, spec, details, fields) {
+	print_pp_fabric_netting_label(row, frm, spec, details, fields);
+};
+
+frappe.is_pp_fabric_label_spec = function (spec, doc) {
+	var bt = String(
+		(spec && (spec.base_template || spec.label_name || spec.name)) ||
+			(doc && (doc.custom_label || doc.label_name)) ||
+			""
+	)
+		.trim()
+		.toLowerCase();
+	return (
+		bt.indexOf("pp fabric") !== -1 ||
+		bt.indexOf("polypropylene") !== -1 ||
+		bt.indexOf("fabric/netting") !== -1 ||
+		bt.indexOf("fabric / netting") !== -1 ||
+		bt.indexOf("raha") !== -1
+	);
+};
+
+function print_pp_fabric_netting_label(row, frm, spec, details, fields) {
+    var f = frm || cur_frm;
+    var doc = (f && f.doc) || {};
+    var size = {
+        w: flt(fields && fields.width_in) || flt(spec && spec.width_in) || 4,
+        h: flt(fields && fields.height_in) || flt(spec && spec.height_in) || 4
+    };
+    var length = String(row.custom_produced_length_mtrs || row.produced_length_mtrs || "0").trim();
+    var gsm = String(
+        spr_format_lamination_gsm_label(row, f, (details && details.gsm) || row.gsm || "")
+    ).trim();
+    var color = String(spr_label_color_value(row, details, f) || row.color || "").trim().toUpperCase();
+    var widthCm = pp_fabric_width_cm(row, details);
+    var gw = (flt(row.gross_weight) || flt(row.net_weight) || 0).toFixed(2);
+    var nw = (flt(row.net_weight) || 0).toFixed(2);
+    var batch = String(row.batch_no || "").trim();
+    var rollNo = String(row.roll_no || "").trim();
+    var party = String(row.party_code || row.order_code || doc.custom_order_code || doc.order_code || "").trim();
+    var itemCode = String(row.item_code || "").trim();
+    var barcodeData = batch || itemCode || party;
+
+    var fld = fields || (spec && spec.fields) || {};
+    var headerTitle = String(fld.header_title || (spec && spec.fields && spec.fields.header_title) || "POLYPROPYLENE FABRIC/ NETTING")
+        .trim()
+        .replace(/\s*\/\s*/g, "/ ");
+    var hsDefault = String(fld.default_hs_code || "56039200").trim() || "56039200";
+    var madeIn = String(fld.made_in_text || "MADE IN INDIA").trim() || "MADE IN INDIA";
+    var widthUnit = String(fld.width_unit || "CM").trim().toUpperCase() || "CM";
+    var widthDisp =
+        widthUnit === "INCHES"
+            ? String(parseFloat((row && (row.width_inch || row.custom_width_inch)) || (details && details.width_inch) || 0) || "") + " INCHES"
+            : widthCm
+              ? String(widthCm) + "CM"
+              : "";
+
+    function openPp(poNumber, hsCode) {
+        var d = {
+            title: headerTitle,
+            po: poNumber || party || "",
+            hs: hsCode || hsDefault,
+            gsm: gsm,
+            color: color || "WHITE",
+            mtr: length,
+            width_disp: widthDisp,
+            gw: gw,
+            nw: nw,
+            batch: batch,
+            roll: rollNo,
+            barcode: barcodeData,
+            made_in: madeIn
+        };
+        var show = function (key, fallback) {
+            if (!fld) return fallback;
+            if (fld[key] === undefined || fld[key] === null || fld[key] === "") return fallback;
+            return cint(fld[key]) ? 1 : 0;
+        };
+        var lines = [];
+        if (d.title) lines.push('<div class="pp-title">' + lt_esc(d.title) + '</div>');
+        if (show("show_po_number", 1) || show("show_order_code", 1)) {
+            lines.push('<div class="pp-line"><span class="pp-k">P.O NUMBER</span><span class="pp-c">:</span><span class="pp-v">' + lt_esc(d.po) + '</span></div>');
+        }
+        if (show("show_hs_code", 1)) {
+            lines.push('<div class="pp-line"><span class="pp-k">HS CODE</span><span class="pp-c">:</span><span class="pp-v">' + lt_esc(d.hs) + '</span></div>');
+        }
+        if (show("show_gsm", 1)) {
+            lines.push('<div class="pp-line"><span class="pp-k">GSM</span><span class="pp-c">:</span><span class="pp-v">' + lt_esc(d.gsm) + '</span></div>');
+        }
+        if (show("show_color", 1)) {
+            lines.push('<div class="pp-line"><span class="pp-k">COLOR</span><span class="pp-c">:</span><span class="pp-v">' + lt_esc(d.color) + '</span></div>');
+        }
+        if (show("show_length", 1)) {
+            lines.push('<div class="pp-line"><span class="pp-k">MTR</span><span class="pp-c">:</span><span class="pp-v">' + lt_esc(d.mtr) + '</span></div>');
+        }
+        if (show("show_width", 1)) {
+            lines.push('<div class="pp-line"><span class="pp-k">WIDTH</span><span class="pp-c">:</span><span class="pp-v">' + lt_esc(d.width_disp) + '</span></div>');
+        }
+        if (show("show_gw", 1)) {
+            lines.push('<div class="pp-line"><span class="pp-k">G. WT</span><span class="pp-c">:</span><span class="pp-v">' + lt_esc(d.gw) + ' KG</span></div>');
+        }
+        if (show("show_nw", 1)) {
+            lines.push('<div class="pp-line"><span class="pp-k">N. WT</span><span class="pp-c">:</span><span class="pp-v">' + lt_esc(d.nw) + ' KG</span></div>');
+        }
+        if (show("show_batch", 1)) {
+            lines.push('<div class="pp-line"><span class="pp-k">BATCH NO</span><span class="pp-c">:</span><span class="pp-v">' + lt_esc(d.batch) + '</span></div>');
+        }
+        if (show("show_roll_no", 0)) {
+            lines.push('<div class="pp-line"><span class="pp-k">ROLL NO</span><span class="pp-c">:</span><span class="pp-v">' + lt_esc(d.roll) + '</span></div>');
+        }
+        var barcodeHtml = show("show_barcode", 1)
+            ? '<div class="pp-barcode"><svg id="pp_barcode"></svg></div>'
+            : "";
+        var madeHtml = show("show_made_in", 1)
+            ? '<div class="pp-made">' + lt_esc(d.made_in) + '</div>'
+            : "";
+        var html = [
+            "<html><head><title>Export Label</title><style>",
+            "@media print { .btn-panel { display:none !important; } @page { size: " + size.w + "in " + size.h + "in; margin: 0; } body { margin: 0; } }",
+            "body { margin:0; background:#eee; font-family: 'Times New Roman', Times, serif; }",
+            ".btn-panel { padding:10px; text-align:center; background:#eee; }",
+            ".btn-panel button { padding:10px 20px; margin:0 5px; font-weight:bold; cursor:pointer; }",
+            ".pp-label { width:" + size.w + "in; height:" + size.h + "in; margin:12px auto; background:#fff; box-sizing:border-box;",
+            " border:2px solid #000; padding:10px 10px 8px; display:flex; flex-direction:column; overflow:hidden; }",
+            ".pp-title { font-family:'Times New Roman',Times,serif; font-size:16px; font-weight:900; text-align:center; text-transform:uppercase; white-space:nowrap; letter-spacing:-0.2px; line-height:1.15; margin:0 0 8px 0; width:100%; }",
+            ".pp-body { flex:1 1 auto; display:flex; flex-direction:column; justify-content:flex-start; gap:3px; min-width:0; }",
+            ".pp-line { font-size:15px; font-weight:700; display:flex; align-items:baseline; gap:4px; line-height:1.25; }",
+            ".pp-k { min-width: 7.2em; text-transform:uppercase; }",
+            ".pp-c { width:0.6em; }",
+            ".pp-v { flex:1 1 auto; font-weight:700; }",
+            ".pp-barcode { text-align:center; margin-top:6px; }",
+            "#pp_barcode { max-width:95%; height:auto; }",
+            ".pp-made { text-align:center; font-size:16px; font-weight:900; margin-top:6px; letter-spacing:0.5px; }",
+            "</style></head><body>",
+            '<div class="btn-panel"><button onclick="window.print()">PRINT</button><button onclick="window.close()" style="margin-left:8px;">CLOSE</button></div>',
+            '<div class="pp-label"><div class="pp-body">',
+            lines.join(""),
+            barcodeHtml,
+            madeHtml,
+            "</div></div>",
+            '<script src="https://cdn.jsdelivr.net/npm/jsbarcode@3.11.0/dist/JsBarcode.all.min.js"><\/script>',
+            "<script>if('" + String(d.barcode).replace(/\\/g, "").replace(/'/g, "") + "'){JsBarcode('#pp_barcode','" +
+                String(d.barcode).replace(/\\/g, "").replace(/'/g, "") +
+                "',{format:'CODE128',displayValue:true,fontSize:13,textMargin:4,height:42,width:1.6,margin:2});}<\/script>",
+            "</body></html>"
+        ].join("");
+        var pw = window.open("", "_blank", "width=900,height=650");
+        if (pw) {
+            pw.document.write(html);
+            pw.document.close();
+        }
+    }
+
+    var soName = String(row.sales_order || row.custom_sales_order || doc.sales_order || doc.custom_sales_order || "").trim();
+    frappe.call({
+        method: "production_entry.production_planning.unified_production_entry_api.get_pp_fabric_label_extras",
+        args: { item_code: itemCode, party_code: party, sales_order: soName },
+        callback: function (r) {
+            var msg = (r && r.message) || {};
+            // Prefer Label Template default HS when configured on the template.
+            var hs = fld.default_hs_code ? hsDefault : String(msg.hs_code || "").trim() || hsDefault;
+            openPp(String(msg.po_number || party || "").trim(), hs || hsDefault);
+        },
+        error: function () {
+            openPp(party, hsDefault);
+        }
+    });
 }
 
 /** Same sticker as Label Template live preview. Values come from the roll. */
 function print_from_label_template(row, frm, spec, details) {
     var saved = (spec && spec.fields) || {};
+    var type = lt_print_type(spec);
     var typePreset = {
-        plain: { show_company: 0, show_process: 1, show_quality: 1, show_order_code: 1, show_gsm: 1, show_color: 1, show_length: 1, show_width: 1, show_gw: 1, show_nw: 1, show_batch: 1, show_barcode: 1, entered_by: 1, despatch_by: 1 },
-        plain_cc: { show_company: 0, show_process: 1, show_quality: 1, show_order_code: 1, show_gsm: 1, show_color: 1, show_length: 1, show_width: 1, show_gw: 1, show_nw: 1, show_batch: 1, show_barcode: 1, entered_by: 1, despatch_by: 1 }
-    }[lt_print_type(spec)] || {};
+        plain: { show_company: 0, show_process: 1, show_job_work_type: 0, show_quality: 1, show_order_code: 1, show_gsm: 1, show_color: 1, show_length: 1, show_width: 1, show_gw: 1, show_nw: 1, show_batch: 1, show_barcode: 1, entered_by: 1, despatch_by: 1 },
+        plain_cc: { show_company: 0, show_process: 1, show_job_work_type: 0, show_quality: 1, show_order_code: 1, show_gsm: 1, show_color: 1, show_length: 1, show_width: 1, show_gw: 1, show_nw: 1, show_batch: 1, show_barcode: 1, entered_by: 1, despatch_by: 1 },
+        pp_fabric: { show_company: 0, show_process: 0, show_job_work_type: 0, show_quality: 0, show_order_code: 1, show_gsm: 1, show_color: 1, show_length: 1, show_width: 1, show_gw: 1, show_nw: 1, show_batch: 1, show_roll_no: 0, show_barcode: 1, entered_by: 0, despatch_by: 0 }
+    }[type] || {};
     var fields = Object.assign({}, typePreset);
     Object.keys(saved).forEach(function (key) {
         if (key === "width_in" || key === "height_in") {
             fields[key] = saved[key];
             return;
         }
+        // Keep Label Template text settings (header, HS default, units, made-in).
+        if (
+            key === "header_title" ||
+            key === "default_hs_code" ||
+            key === "made_in_text" ||
+            key === "width_unit"
+        ) {
+            if (saved[key] === undefined || saved[key] === null || saved[key] === "") return;
+            fields[key] = saved[key];
+            return;
+        }
+        // Allow explicit 0 (unchecked) — do not treat 0 as "missing".
         if (saved[key] === undefined || saved[key] === null || saved[key] === "") return;
         fields[key] = cint(saved[key]) ? 1 : 0;
     });
+    // Label Template "Show Movement Type" checkbox is the only source of truth.
+    if (Object.prototype.hasOwnProperty.call(saved, "show_job_work_type")) {
+        fields.show_job_work_type = cint(saved.show_job_work_type) ? 1 : 0;
+    } else {
+        fields.show_job_work_type = 0;
+    }
     var f = frm || cur_frm;
     var doc = (f && f.doc) || {};
-    var type = lt_print_type(spec);
+    var customerId = String(
+        row.customer ||
+        doc.customer ||
+        row.custom_customer ||
+        doc.custom_customer ||
+        ""
+    ).trim();
+    var directName = String(row.customer_name || doc.customer_name || "").trim();
+    // Scandinavian / Customer 4x6 Label Template must use the Article No layout
+    // (same as Label Template form preview) — not the generic GSM table.
+    if (type === "customer_4x6") {
+        var d4 = {
+            gsm: (function () {
+                var pre = String(
+                    (row && row._lamination_gsm_label) || (details && details.gsm) || ""
+                ).trim();
+                if (pre && /\(\s*\d+\s*\+/.test(pre)) return pre;
+                return spr_format_lamination_gsm_label(row, f, row.gsm || (details && details.gsm) || "");
+            })(),
+            nw: (flt(row.net_weight) || 0).toFixed(2),
+            quality: (details && details.quality) || row.quality || ""
+        };
+        build_customer_4x6_data(row, d4, function (label_data) {
+            var html4x6 = get_customer_4x6_format(label_data);
+            var pw = window.open("", "_blank", "width=920,height=520");
+            if (pw) {
+                pw.document.write(html4x6);
+                pw.document.close();
+            }
+        });
+        return;
+    }
+    var exportLayout =
+        type === "pp_fabric" ||
+        cint((spec && spec.export_layout) || fields.export_layout) ||
+        (typeof frappe.is_pp_fabric_label_spec === "function" && frappe.is_pp_fabric_label_spec(spec, doc));
+    if (exportLayout) {
+        print_pp_fabric_netting_label(row, frm, spec, details, fields);
+        return;
+    }
     var widthNum = parseFloat(row.width_inch || details.width_inch || 0) || 0;
-    var widthVal = type === "reliance" ? (widthNum * 2.54).toFixed(2) : String(widthNum || "");
+    // Never take width_label / item-name overrides that already contain "( NNN MM )" —
+    // those leak onto GSM fabric labels. Combination / multi-width (*) is OK.
+    var widthOverrideRaw = String(
+        (details && (details.width_display || details.width_val || details.width_label)) ||
+            row.width_label ||
+            row.combination ||
+            ""
+    ).trim();
+    var widthOverride = /\(\s*\d+(?:\.\d+)?\s*MM\s*\)/i.test(widthOverrideRaw)
+        ? ""
+        : widthOverrideRaw;
+    var widthVal = widthOverride
+        ? widthOverride
+        : type === "reliance"
+          ? (widthNum * 2.54).toFixed(2)
+          : String(widthNum || "");
+    function openLabel(customerName, jobWorkType) {
     var d = {
         company: "Jayashree Spun Bond",
         process: "Non Woven Fabrics",
         email: "enquiry@jayashreespunbond.com",
         quality: details.quality || row.quality || "",
-        color: details.color || row.color || "",
-        gsm: details.gsm || row.gsm || "",
+        color: spr_label_color_value(row, details, f) || details.color || row.color || "",
+        design: spr_label_design_pair(row, f) || "",
+        job_work_type: String(
+            jobWorkType ||
+                row.custom_purpose ||
+                row.job_work_type ||
+                (details && (details.job_work_type || details.custom_purpose)) ||
+                ""
+        ).trim(),
+        gsm: (function () {
+            var pre = String(
+                (row && row._lamination_gsm_label) || (details && details.gsm) || ""
+            ).trim();
+            if (pre && /\(\s*\d+\s*\+/.test(pre)) return pre;
+            return spr_format_lamination_gsm_label(row, f, row.gsm || (details && details.gsm) || "");
+        })(),
         width_val: widthVal,
         length: row.custom_produced_length_mtrs || row.produced_length_mtrs || "0",
+        sheet_size: String(
+            row.custom_sheet_size ||
+                details.sheet_size ||
+                details.custom_sheet_size ||
+                row.sheet_size ||
+                ""
+        ).trim(),
+        pcs_per_bundle: String(
+            row.custom_pcs_per_bundle != null && row.custom_pcs_per_bundle !== ""
+                ? row.custom_pcs_per_bundle
+                : details.pcs_per_bundle || details.custom_pcs_per_bundle || ""
+        ).trim(),
+        bundle_per_bora: String(
+            row.custom_bundle_per_bora != null && row.custom_bundle_per_bora !== ""
+                ? row.custom_bundle_per_bora
+                : details.bundle_per_bora || details.custom_bundle_per_bora || ""
+        ).trim(),
         gw: (flt(row.gross_weight) || flt(row.net_weight) || 0).toFixed(2),
         nw: (flt(row.net_weight) || 0).toFixed(2),
         batch_no: row.batch_no || "",
-        roll_no: row.roll_no || "",
+        roll_no: row.roll_no || row.roll_numbers || "",
         order_code: row.party_code || row.order_code || doc.custom_order_code || doc.order_code || "",
-        customer_name: row.customer_name || doc.customer_name || ""
+        customer_name: String(customerName || directName || "").trim()
     };
     var size = {
         w: flt(fields.width_in) || flt(spec.width_in) || 4,
         h: flt(fields.height_in) || flt(spec.height_in) || 4
     };
     var tr = function (label, value) {
-        return "<tr><td class=\"label\">" + label + "</td><td class=\"colon\">:</td><td class=\"value\">" + lt_esc(value) + "</td></tr>";
+        var valueClass = "value";
+        if (label === "GSM" && String(value || "").indexOf("(") >= 0) {
+            valueClass += " gsm-breakdown";
+        }
+        return (
+            "<tr><td class=\"label\">" +
+            label +
+            "</td><td class=\"colon\">:</td><td class=\"" +
+            valueClass +
+            "\">" +
+            lt_esc(value) +
+            "</td></tr>"
+        );
     };
     var rows = [];
+    if (lt_flag(fields, "show_job_work_type")) {
+        rows.push(tr("MOVEMENT TYPE", d.job_work_type || "—"));
+    }
     if (lt_flag(fields, "show_gsm")) rows.push(tr("GSM", d.gsm));
+    // Only when Label Template checkbox "Design Code & Name" is checked
+    if (spr_label_show_design(fields)) {
+        rows.push(tr("DESIGN CODE & NAME", d.design || "—"));
+    }
     if (lt_flag(fields, "show_color")) rows.push(tr("COLOR", d.color));
     var widthDisplay = String(d.width_val).replace(/ inches/ig, "").replace(/ inch/ig, "").replace(/"/g, "").trim();
-    var valWidth = type === "reliance" ? (parseFloat(widthDisplay) || 0).toFixed(2) + " Cms" : widthDisplay + " INCHES";
-    if (!lt_flag(fields, "show_sheet_size") && !lt_flag(fields, "show_total_sheets")) {
+    var valWidth;
+    if (type === "reliance") {
+        valWidth = (parseFloat(widthDisplay) || 0).toFixed(2) + " Cms";
+    } else if (/inche?s?\b/i.test(String(d.width_val || "")) || /\*/.test(widthDisplay)) {
+        // Bundle / preformatted width (e.g. "13 * 2.25 Inches") — keep as-is, uppercase.
+        valWidth = String(d.width_val || widthDisplay).toUpperCase();
+        if (!/inche?s?\b/i.test(valWidth)) {
+            valWidth = widthDisplay + " INCHES";
+        }
+    } else {
+        valWidth = widthDisplay + " INCHES";
+    }
+    // WIDTH: GSM / fabric = "N INCHES" only. MM only for lamination PE.
+    if (type === "reliance") {
+        /* keep cms already set above */
+    } else {
+        var _inchOnly =
+            parseFloat(row.width_inch || (details && details.width_inch) || widthNum || 0) || 0;
+        if (!_inchOnly) {
+            var _m = String(valWidth || "").match(/(\d+(?:\.\d+)?)/);
+            _inchOnly = _m ? parseFloat(_m[1]) : 0;
+        }
+        // Always rebuild from inches — never keep width_label / item-name MM noise.
+        valWidth = _inchOnly ? String(_inchOnly) + " INCHES" : spr_strip_width_mm(valWidth);
+        if (spr_is_lamination_label_row(row, f)) {
+            valWidth = spr_append_width_mm_from_item(row, valWidth);
+        }
+    }
+    var sheetCuttingLayout =
+        lt_flag(fields, "show_sheet_size") ||
+        lt_flag(fields, "show_pcs_per_bundle") ||
+        lt_flag(fields, "show_bundle_per_bora") ||
+        lt_flag(fields, "show_total_sheets");
+    if (!sheetCuttingLayout) {
         if (lt_flag(fields, "show_length")) rows.push(tr("LENGTH", d.length + " Mtrs"));
-        if (lt_flag(fields, "show_width") && type !== "perfect") rows.push(tr("WIDTH", valWidth));
+        if (lt_flag(fields, "show_width") && type !== "perfect") {
+            rows.push(tr("WIDTH", valWidth));
+        }
+    } else {
+        // Sheet Cutting Label Template: Sheet Size + pcs fields from roll (not hardcoded).
+        // When sheet-size layout is on, always emit pcs/bundle lines (flags may be missing
+        // on older template meta / cached print specs).
+        if (lt_flag(fields, "show_sheet_size")) {
+            rows.push(tr("SHEET SIZE", d.sheet_size || "—"));
+        }
+        // Single line: Pieces = pcs/bundle * bundle/bora = total
+        // e.g. PIECES : 500 * 5 = 2500
+        var showPcsLine =
+            lt_flag(fields, "show_pcs_per_bundle") ||
+            lt_flag(fields, "show_bundle_per_bora") ||
+            lt_flag(fields, "show_sheet_size") ||
+            !!d.pcs_per_bundle ||
+            !!d.bundle_per_bora;
+        if (showPcsLine) {
+            var pcsN = cint(d.pcs_per_bundle) || 0;
+            var bunN = cint(d.bundle_per_bora) || 0;
+            var totalPcs =
+                cint(
+                    details.total_sheets ||
+                        row.custom_total_pcs ||
+                        row.custom_total_produced_sheets ||
+                        0
+                ) || (pcsN > 0 && bunN > 0 ? pcsN * bunN : 0);
+            var piecesVal =
+                pcsN > 0 && bunN > 0
+                    ? pcsN + " * " + bunN + " = " + (totalPcs || pcsN * bunN)
+                    : pcsN || bunN || totalPcs || "—";
+            rows.push(tr("PIECES", piecesVal));
+        } else if (lt_flag(fields, "show_total_sheets")) {
+            var totalSheetsOnly =
+                details.total_sheets ||
+                row.custom_total_pcs ||
+                row.custom_total_produced_sheets ||
+                "";
+            rows.push(tr("TOTAL PCS", totalSheetsOnly || "—"));
+        }
     }
     if (lt_flag(fields, "show_gw")) rows.push(tr("GROSS WEIGHT", d.gw + " Kgs"));
     if (lt_flag(fields, "show_nw")) rows.push(tr("NET WEIGHT", d.nw + " Kgs"));
@@ -300,19 +909,25 @@ function print_from_label_template(row, frm, spec, details) {
         if (lt_flag(fields, "despatch_by")) signs += lt_signature_box("DESPATCH BY", "");
         signs += "</div>";
     }
+    // rows already includes JOB WORK TYPE — do not count it again.
     var total = rows.length;
     if (lt_flag(fields, "show_company")) total++;
     if (lt_flag(fields, "show_process")) total++;
     if (lt_flag(fields, "show_quality")) total++;
+    if (lt_flag(fields, "show_customer") && d.customer_name) total++;
     if (lt_flag(fields, "show_batch")) total++;
-    if (lt_flag(fields, "show_barcode")) total += 2.5;
-    if (lt_flag(fields, "entered_by") || lt_flag(fields, "despatch_by")) total += 1.5;
-    var density = total / size.h;
-    var barcodeHeight = 46;
-    if (density >= 6) barcodeHeight = 16;
-    else if (density >= 5) barcodeHeight = 20;
-    else if (density >= 4) barcodeHeight = 28;
-    else if (density >= 3) barcodeHeight = 36;
+    if (lt_flag(fields, "show_barcode")) total += 2.0;
+    if (lt_flag(fields, "entered_by") || lt_flag(fields, "despatch_by")) total += 1.3;
+    var density = total / (size.h || 4);
+    // Compact barcode so BATCH line never collides with the bars.
+    var barcodeHeight = 32;
+    var barcodeFont = 11;
+    var barcodeTextMargin = 4;
+    if (density >= 4.8) {
+        barcodeHeight = 22; barcodeFont = 10; barcodeTextMargin = 3;
+    } else if (density >= 4.2) {
+        barcodeHeight = 26; barcodeFont = 10; barcodeTextMargin = 3;
+    }
     var barcodeData = String(d.batch_no || "").replace(/\\/g, "").replace(/'/g, "");
     var html = [
         "<html><head><title>Label Preview — ", lt_esc(spec.label_name || spec.name || "Template"), "</title><style>",
@@ -325,13 +940,49 @@ function print_from_label_template(row, frm, spec, details) {
         "<div class=\"bottom-block\">", footer, barcode, signs, "</div>",
         "</div>",
         "<script src=\"https://cdn.jsdelivr.net/npm/jsbarcode@3.11.0/dist/JsBarcode.all.min.js\"><\/script>",
-        "<script>if('", barcodeData, "'){JsBarcode('#barcode','", barcodeData, "',{format:'CODE128',displayValue:true,text:'", barcodeData, "',fontSize:12,textMargin:14,height:", String(barcodeHeight), ",width:1.7,margin:2});}<\/script>",
+        "<script>if('", barcodeData, "'){JsBarcode('#barcode','", barcodeData, "',{format:'CODE128',displayValue:true,text:'", barcodeData, "',fontSize:", String(barcodeFont), ",textMargin:", String(barcodeTextMargin), ",height:", String(barcodeHeight), ",width:1.6,margin:2});}<\/script>",
         "</body></html>"
     ].join("");
     var pw = window.open("", "_blank", "width=900,height=650");
     if (pw) {
         pw.document.write(html);
         pw.document.close();
+    }
+    }
+    function finishWithJobWork(customerName) {
+        var localPurpose = String(
+            row.custom_purpose || row.job_work_type || (details && (details.job_work_type || details.custom_purpose)) || ""
+        ).trim();
+        // Always resolve purpose when the row should show — do not open without the API value.
+        if (!lt_flag(fields, "show_job_work_type")) {
+            openLabel(customerName, localPurpose);
+            return;
+        }
+        if (localPurpose) {
+            openLabel(customerName, localPurpose);
+            return;
+        }
+        frappe.call({
+            method: "production_entry.production_planning.unified_production_entry_api.get_job_work_type_for_label",
+            args: {
+                production_plan: doc.production_plan || doc.custom_production_plan || row.production_plan || "",
+                item_code: row.item_code || "",
+                planning_sheet: doc.custom_planning_sheet || row.planning_sheet || "",
+                sales_order_item: row.sales_order_item || row.so_item || ""
+            },
+            callback: function (r) {
+                var jwt = String((r && r.message && (r.message.job_work_type || r.message.custom_purpose)) || "").trim();
+                openLabel(customerName, jwt || "—");
+            },
+            error: function () {
+                openLabel(customerName, "—");
+            }
+        });
+    }
+    if (lt_flag(fields, "show_customer") && customerId) {
+        fetch_customer_display_name(customerId, finishWithJobWork);
+    } else {
+        finishWithJobWork(directName);
     }
 }
 
@@ -459,6 +1110,13 @@ frappe.run_print_logic = function (row_name, final_width_display, final_gsm, fin
             quality: final_quality || "NON WOVEN FABRIC",
             gsm: final_gsm,
             color: final_color,
+            design: spr_label_design_pair(row, f) || "",
+            job_work_type: String(
+                row.custom_purpose ||
+                    row.job_work_type ||
+                    (normalized_custom_fields && normalized_custom_fields.job_work_type) ||
+                    ""
+            ).trim(),
             width_val: final_width_display,
             item_code: row.item_code || "",
             barcode_data: row.batch_no || "",
@@ -471,24 +1129,49 @@ frappe.run_print_logic = function (row_name, final_width_display, final_gsm, fin
             customer_name: customer_name || ""
         };
 
-        if (is_customer_4x6) {
-            build_customer_4x6_data(row, d, function (label_data) {
-                var html4x6 = get_customer_4x6_format(label_data);
-                var pw = window.open('', '_blank', 'width=920,height=520');
-                if (pw) {
-                    pw.document.write(html4x6);
-                    pw.document.close();
+        var openGrid = function () {
+            if (is_customer_4x6) {
+                build_customer_4x6_data(row, d, function (label_data) {
+                    var html4x6 = get_customer_4x6_format(label_data);
+                    var pw = window.open('', '_blank', 'width=920,height=520');
+                    if (pw) {
+                        pw.document.write(html4x6);
+                        pw.document.close();
+                    }
+                });
+                return;
+            }
+
+            var htmlContent = get_grid_format(d, label_type, normalized_custom_fields);
+            var printWindow = window.open('', '_blank', 'height=650,width=500');
+            if (printWindow) {
+                printWindow.document.write(htmlContent);
+                printWindow.document.close();
+            }
+        };
+
+        if (cint((normalized_custom_fields || {}).show_job_work_type) && !d.job_work_type) {
+            frappe.call({
+                method: "production_entry.production_planning.unified_production_entry_api.get_job_work_type_for_label",
+                args: {
+                    production_plan: (f.doc || {}).production_plan || (f.doc || {}).custom_production_plan || row.production_plan || "",
+                    item_code: row.item_code || "",
+                    planning_sheet: (f.doc || {}).custom_planning_sheet || row.planning_sheet || "",
+                    sales_order_item: row.sales_order_item || row.so_item || ""
+                },
+                callback: function (r) {
+                    d.job_work_type = String(
+                        (r && r.message && (r.message.job_work_type || r.message.custom_purpose)) || ""
+                    ).trim();
+                    openGrid();
+                },
+                error: function () {
+                    openGrid();
                 }
             });
             return;
         }
-
-        var htmlContent = get_grid_format(d, label_type, normalized_custom_fields);
-        var printWindow = window.open('', '_blank', 'height=650,width=500');
-        if (printWindow) {
-            printWindow.document.write(htmlContent);
-            printWindow.document.close();
-        }
+        openGrid();
     };
 
     var custom_customer_id = String(
@@ -582,6 +1265,71 @@ function fetch_customer_display_name(customer_id, callback) {
             finish(customer_id);
         }
     });
+}
+
+/** Remove trailing / embedded "( NNN MM )" from a WIDTH display string. */
+function spr_strip_width_mm(valWidth) {
+    return String(valWidth || "")
+        .replace(/\s*\(\s*\d+(?:\.\d+)?\s*MM\s*\)/gi, "")
+        .replace(/\s+$/, "")
+        .trim();
+}
+
+/** Parse "( 1020 MM )" from item name — last MM paren wins. */
+function spr_width_mm_from_item_name(itemName) {
+    var src = String(itemName || "");
+    var mm = "";
+    var re = /\(\s*(\d+(?:\.\d+)?)\s*MM\s*\)/gi;
+    var m;
+    while ((m = re.exec(src)) !== null) {
+        mm = m[1];
+    }
+    return mm;
+}
+
+/** JSB item codes encode fabric width mm in the last 4 digits (e.g. …0815 → 815). */
+function spr_width_mm_from_item_code(itemCode) {
+    var digits = String(itemCode || "").replace(/\D/g, "");
+    if (digits.length < 4) return "";
+    var mm = parseInt(digits.slice(-4), 10);
+    if (!mm || mm < 50 || mm > 5000) return "";
+    return String(mm);
+}
+
+function spr_width_mm_from_width_inch(widthInch) {
+    var inch = parseFloat(widthInch);
+    if (!inch || inch <= 0) return "";
+    var mm = Math.round(inch * 25.4);
+    if (!mm || mm < 50) return "";
+    return String(mm);
+}
+
+/**
+ * Append " ( NNN MM )" to WIDTH — call only for lamination labels.
+ * Falls back to item_code / width_inch when SPI.item_name is empty (Admin/GSM path).
+ */
+function spr_append_width_mm_from_item(row, valWidth) {
+    var text = spr_strip_width_mm(valWidth);
+    // Caller must only invoke for lamination; refuse silent double-append.
+    var mm = spr_width_mm_from_item_name(row && row.item_name);
+    if (!mm && row && row.item_code) {
+        try {
+            var it =
+                (typeof locals !== "undefined" && locals.Item && locals.Item[row.item_code]) ||
+                null;
+            if (it && it.item_name) mm = spr_width_mm_from_item_name(it.item_name);
+        } catch (e) {
+            /* ignore */
+        }
+    }
+    if (!mm && row && row.item_code) {
+        mm = spr_width_mm_from_item_code(row.item_code);
+    }
+    if (!mm && row) {
+        mm = spr_width_mm_from_width_inch(row.width_inch || row.custom_width_inch);
+    }
+    if (!mm) return text;
+    return text.replace(/\s+$/, "") + " ( " + mm + " MM )";
 }
 
 function round_width_mm_to_5(wmm) {
@@ -680,8 +1428,10 @@ function strip_html_simple(s) {
 function scandinavian_treatment_display(raw) {
     var s = String(raw || "").toLowerCase().replace(/\s+/g, " ").trim();
     if (!s) return "";
+    if (s === "hi" || s === "ho" || s === "fr" || s === "uv") return s.toUpperCase();
     if (s.indexOf("hydrophilic") !== -1) return "HI";
-    if (s.indexOf("hydrophobic") !== -1) return "HO";
+    // Premium (and hydrophobic) → HO on Scandinavian labels
+    if (s.indexOf("hydrophobic") !== -1 || s.indexOf("premium") !== -1) return "HO";
     if (s.indexOf("fire retardant") !== -1 || s.indexOf("fire-retardant") !== -1) return "FR";
     if (/\buv\b/.test(s)) return "UV";
     return String(raw || "").trim();
@@ -750,6 +1500,43 @@ function build_customer_4x6_data(row, base_data, callback) {
         return;
     }
 
+    // Operators often cannot list Sales Orders (company User Permission). Prefer
+    // whitelist API that returns only Article No / Article / Tracking (read-only).
+    frappe.call({
+        method: "production_entry.production_planning.scandinavian_label_api.get_scandinavian_label_so_fields",
+        args: {
+            party_code: order_code,
+            item_code: row.item_code || ""
+        },
+        callback: function (r) {
+            var msg = (r && r.message) || {};
+            if (msg.article_no || msg.article_name || msg.tracking_no) {
+                callback({
+                    article_no: String(msg.article_no || "").trim(),
+                    article_name: String(msg.article_name || "").trim(),
+                    tracking_no: String(msg.tracking_no || fallbacks.tracking_no || "").trim(),
+                    basis_weight: fallbacks.basis_weight,
+                    rolls_in_package: fallbacks.rolls_in_package,
+                    length_per_roll: fallbacks.length_per_roll,
+                    width_mm: fallbacks.width_mm,
+                    m2_in_package: fallbacks.m2_in_package,
+                    kg_per_package: fallbacks.kg_per_package,
+                    treatment: fallbacks.treatment,
+                    customer_company: fallbacks.customer_company,
+                    customer_address: fallbacks.customer_address,
+                    customer_contact: fallbacks.customer_contact
+                });
+                return;
+            }
+            resolve_sales_order_docname_fallback(order_code, row, fallbacks, callback);
+        },
+        error: function () {
+            resolve_sales_order_docname_fallback(order_code, row, fallbacks, callback);
+        }
+    });
+}
+
+function resolve_sales_order_docname_fallback(order_code, row, fallbacks, callback) {
     resolve_sales_order_docname(order_code, function (so_name) {
         if (!so_name) {
             callback(fallbacks);
@@ -890,8 +1677,18 @@ function get_grid_format(d, type, custom_fields) {
     if (isCustom && fields.show_customer && d.customer_name) {
         customer_header_row = '<div class="customer-sub">' + escape_html(d.customer_name) + '</div>';
     }
+    if (fields.show_job_work_type) {
+        rows.push(
+            '<tr><td><span class="lbl">MOVEMENT TYPE</span></td><td class="colon">:</td><td><span class="val">' +
+                escape_html(d.job_work_type || "—") +
+                "</span></td></tr>"
+        );
+    }
     if (fields.show_gsm) {
         rows.push('<tr><td><span class="lbl">GSM</span></td><td class="colon">:</td><td><span class="val">' + d.gsm + '</span></td></tr>');
+    }
+    if (spr_label_show_design(fields) && d.design) {
+        rows.push('<tr><td><span class="lbl">DESIGN CODE & NAME</span></td><td class="colon">:</td><td><span class="val">' + escape_html(d.design) + '</span></td></tr>');
     }
     if (d.color && fields.show_color) {
         rows.push('<tr><td><span class="lbl">COLOR</span></td><td class="colon">:</td><td><span class="val">' + escape_html(d.color) + '</span></td></tr>');
@@ -1078,7 +1875,7 @@ function get_customer_4x6_format(d) {
         'html, body { font-family: Arial, Helvetica, sans-serif; margin: 0; padding: 0; background: #eee; }' +
         'body { min-height: 100vh; box-sizing: border-box; }' +
         '.btn-panel { padding: 10px; background: #eee; text-align: center; }' +
-        '.label { width: 6in; height: 4in; min-width: 6in; min-height: 4in; max-width: 6in; max-height: 4in; margin: 14px auto; background: #fff; box-sizing: border-box; border: 2px solid #000; padding: 8px 12px 6px; display: flex; flex-direction: column; justify-content: space-between; overflow: hidden; flex-shrink: 0; }' +
+        '.label { width: 6in; height: 4in; min-width: 6in; min-height: 4in; max-width: 6in; max-height: 4in; margin: 14px auto; background: #fff; box-sizing: border-box; border: none; padding: 8px 12px 6px; display: flex; flex-direction: column; justify-content: space-between; overflow: hidden; flex-shrink: 0; }' +
         '.top-block { flex: 0 0 auto; }' +
         '.top-block > p:nth-child(1) { margin: 0 0 2px; }' +
         '.top-block > p:nth-child(2) { margin: 0 0 6px; }' +
@@ -1100,9 +1897,9 @@ function get_customer_4x6_format(d) {
         '.cell-right { text-align: right; align-items: flex-end; }' +
         '.cell-right .k, .cell-right .v { text-align: right; }' +
         '.footer { flex: 0 0 auto; padding-top: 2px; }' +
-        '.cust-name { text-align: center; font-size: 17px; font-weight: 700; margin: 0; }' +
-        '.cust-addr { text-align: center; font-size: 11px; margin-top: 2px; text-decoration: underline; }' +
-        '.cust-contact { text-align: center; font-size: 10px; margin-top: 2px; line-height: 1.2; }' +
+        '.cust-name { text-align: center; font-size: 22px; font-weight: 700; margin: 0; }' +
+        '.cust-addr { text-align: center; font-size: 15px; margin-top: 3px; text-decoration: underline; }' +
+        '.cust-contact { text-align: center; font-size: 14px; margin-top: 3px; line-height: 1.25; }' +
         '</style></head><body>' +
         '<div class="btn-panel"><button onclick="window.print()" style="padding:10px 20px; font-weight:bold; cursor:pointer;">PRINT</button><button onclick="window.close()" style="padding:10px 20px; margin-left:10px;">CLOSE</button></div>' +
         '<div class="label">' +
@@ -1148,7 +1945,8 @@ function normalize_custom_fields(custom_fields) {
     var defaults = {
         show_company: 1, show_email: 1, show_customer: 1, show_quality: 1, show_order_code: 1,
         show_gsm: 1, show_color: 1, show_width: 1, show_length: 1, show_gw: 1, show_nw: 1,
-        show_batch: 1, show_barcode: 1, width_in: 4, height_in: 4
+        show_batch: 1, show_barcode: 1, show_design_code_and_name: 0, design_code_and_name: 0,
+        width_in: 4, height_in: 4
     };
     if (!custom_fields) return defaults;
 
@@ -1159,6 +1957,13 @@ function normalize_custom_fields(custom_fields) {
         var s = String(v).trim().toLowerCase();
         return s === "1" || s === "true" || s === "yes" || s === "on";
     };
+
+    var showDesign = as_bool(
+        custom_fields.show_design_code_and_name != null && custom_fields.show_design_code_and_name !== ""
+            ? custom_fields.show_design_code_and_name
+            : custom_fields.design_code_and_name,
+        0
+    );
 
     return {
         show_company: as_bool(custom_fields.show_company, 1),
@@ -1174,6 +1979,8 @@ function normalize_custom_fields(custom_fields) {
         show_nw: as_bool(custom_fields.show_nw, 1),
         show_batch: as_bool(custom_fields.show_batch, 1),
         show_barcode: as_bool(custom_fields.show_barcode, 1),
+        show_design_code_and_name: showDesign,
+        design_code_and_name: showDesign,
         width_in: flt(custom_fields.width_in) || 4,
         height_in: flt(custom_fields.height_in) || 4
     };
@@ -1185,27 +1992,29 @@ frappe.generate_bundle_sticker_flow = function (sticker_row, frm, gridRow) {
     var doc = (f && f.doc) || {};
     var sticker = sticker_row || {};
     var row = gridRow || {};
-    var combination = String(sticker.combination || row.combination || "").trim();
+    var combination = String(sticker.combination || row.combination || row.width_label || "").trim();
     var packCount = parseInt(sticker.rolls_per_bundle || row.pack_count || 0, 10) || 0;
-    var segW = flt(row.segment_width || 0);
+    var segW = flt(row.segment_width || row.width_inch || 0);
     if (!segW && combination) {
-        var cm = combination.match(/(\d+(?:\.\d+)?)\s*\*/);
+        var cm = combination.match(/(\d+(?:\.\d+)?)\s*(?:\*|x)/i);
         if (cm) {
-            segW = flt(cm[1]);
+            // Prefer the segment width after "*" when format is "13 * 2.25"
+            var cm2 = combination.match(/\*\s*(\d+(?:\.\d+)?)/);
+            segW = flt((cm2 && cm2[1]) || cm[1]);
         }
     }
     var widthDisplay = combination;
     if (!widthDisplay && packCount > 0 && segW > 0) {
         widthDisplay = packCount + " * " + segW + " Inches";
     }
-    var rollNumbers = String(sticker.roll_numbers || row.roll_numbers || "").trim();
+    var rollNumbers = String(sticker.roll_numbers || row.roll_numbers || row.roll_no || "").trim();
     var lengthVal = sticker.produced_length_mtrs || sticker.custom_produced_length_mtrs
         || row.produced_length_mtrs || row.meter_roll || "0";
     var gw = flt(sticker.sticker_bundle_gross_weight_kg || row.gross_weight || 0);
     var nw = flt(sticker.sticker_bundle_weight || row.net_weight || 0);
     var batchNo = String(sticker.batch_no || row.batch_no || "").trim();
     var quality = String(row.quality || "").trim();
-    var color = String(row.color || "").trim();
+    var color = String(spr_label_color_value(row, {}, frm) || row.color || "").trim();
     var gsm = String(row.gsm || sticker.gsm || "").trim();
     var partyCode = String(row.party_code || doc.custom_order_code || "").trim();
     var qualityAndOrder = [quality, partyCode].filter(function (s) { return !!s; }).join(" | ");
@@ -1225,69 +2034,144 @@ frappe.generate_bundle_sticker_flow = function (sticker_row, frm, gridRow) {
         barcode_data: batchNo
     };
 
-    var htmlContent = get_bundle_label_format(d);
-    var printWindow = window.open("", "_blank", "height=650,width=500");
-    if (printWindow) {
-        printWindow.document.write(htmlContent);
-        printWindow.document.close();
+    function openDefaultBundleLabel() {
+        // Same path as single-roll Plain/Default labels: template printer with
+        // ENTERED BY / DESPATCH BY signature rows (not legacy Bundle Label Preview).
+        var synthetic = {
+            quality: quality || "NON WOVEN FABRIC",
+            color: color,
+            gsm: gsm,
+            width_inch: segW || row.width_inch || 0,
+            width_label: widthDisplay,
+            combination: combination || widthDisplay,
+            produced_length_mtrs: lengthVal,
+            custom_produced_length_mtrs: lengthVal,
+            gross_weight: gw,
+            net_weight: nw,
+            batch_no: batchNo,
+            roll_no: rollNumbers,
+            roll_numbers: rollNumbers,
+            party_code: partyCode,
+            order_code: partyCode,
+            item_name: row.item_name || "",
+            item_code: row.item_code || "",
+            customer: row.customer || doc.customer || doc.custom_customer || "",
+            customer_name: row.customer_name || doc.customer_name || "",
+        };
+        var spec = {
+            from_template: true,
+            label_name: "Default",
+            name: "Default",
+            base_template: "default",
+            fields: {
+                show_company: 1,
+                show_email: 1,
+                show_customer: 0,
+                show_quality: 1,
+                show_order_code: 1,
+                show_gsm: 1,
+                show_color: 1,
+                show_width: 1,
+                show_length: 1,
+                show_gw: 1,
+                show_nw: 1,
+                show_batch: 1,
+                show_roll_no: 1,
+                show_barcode: 1,
+                entered_by: 1,
+                despatch_by: 1,
+                width_in: 4,
+                height_in: 4,
+            },
+        };
+        print_from_label_template(synthetic, f, spec, {
+            gsm: gsm,
+            color: color,
+            quality: quality || "NON WOVEN FABRIC",
+            width_display: widthDisplay,
+            width_label: widthDisplay,
+        });
     }
+
+    // Honor SPR / PP Label Template (e.g. Prawin) — same path as single-roll print.
+    var raw_label = String(
+        (doc && doc.custom_label) ||
+            row.label_type ||
+            (f && f._bundle_label_type) ||
+            "Default"
+    ).trim() || "Default";
+    if (!raw_label || raw_label.toLowerCase() === "default") {
+        openDefaultBundleLabel();
+        return;
+    }
+
+    resolve_label_template_spec(raw_label, doc, function (spec) {
+        if (!(spec && spec.from_template)) {
+            openDefaultBundleLabel();
+            return;
+        }
+        var synthetic = {
+            quality: quality,
+            color: color,
+            gsm: gsm,
+            width_inch: segW || row.width_inch || 0,
+            width_label: widthDisplay,
+            combination: combination || widthDisplay,
+            produced_length_mtrs: lengthVal,
+            custom_produced_length_mtrs: lengthVal,
+            gross_weight: gw,
+            net_weight: nw,
+            batch_no: batchNo,
+            roll_no: rollNumbers,
+            roll_numbers: rollNumbers,
+            party_code: partyCode,
+            order_code: partyCode,
+            item_name: row.item_name || "",
+            item_code: row.item_code || "",
+            customer: row.customer || doc.customer || doc.custom_customer || "",
+            customer_name: row.customer_name || doc.customer_name || "",
+        };
+        print_from_label_template(synthetic, f, spec, {
+            gsm: gsm,
+            color: color,
+            quality: quality,
+            width_display: widthDisplay,
+            width_label: widthDisplay,
+        });
+    });
 };
+frappe.generate_bundle_sticker_flow.__peJwtVer = "20261128bundle3";
+// Stable handle so pe_force_jwt can re-assert after webpack overwrites.
+window.__pe_app_generate_bundle_sticker_flow = frappe.generate_bundle_sticker_flow;
 
+/** Legacy name kept for webpack-inlined callers — same layout as single-roll Default. */
 function get_bundle_label_format(d) {
-    var rows = [];
-    if (d.gsm) {
-        rows.push('<tr><td><span class="lbl">GSM</span></td><td class="colon">:</td><td><span class="val">' + escape_html(d.gsm) + '</span></td></tr>');
-    }
-    if (d.color) {
-        rows.push('<tr><td><span class="lbl">COLOR</span></td><td class="colon">:</td><td><span class="val">' + escape_html(d.color) + '</span></td></tr>');
-    }
-    if (d.length) {
-        rows.push('<tr><td><span class="lbl">LENGTH</span></td><td class="colon">:</td><td><span class="val">' + escape_html(String(d.length)) + ' MTRS</span></td></tr>');
-    }
-    if (d.width_val) {
-        rows.push('<tr><td><span class="lbl">WIDTH</span></td><td class="colon">:</td><td><span class="val">' + escape_html(String(d.width_val).toUpperCase()) + '</span></td></tr>');
-    }
-    rows.push('<tr><td><span class="lbl">GROSS WEIGHT</span></td><td class="colon">:</td><td><span class="val">' + escape_html(d.gw) + ' KGS</span></td></tr>');
-    rows.push('<tr><td><span class="lbl">NET WEIGHT</span></td><td class="colon">:</td><td><span class="val">' + escape_html(d.nw) + ' KGS</span></td></tr>');
-    if (d.batch_no) {
-        rows.push('<tr><td><span class="lbl">BATCH NO</span></td><td class="colon">:</td><td><span class="val">' + escape_html(d.batch_no) + '</span></td></tr>');
-    }
-    if (d.roll_numbers) {
-        rows.push('<tr><td><span class="lbl">ROLL NO</span></td><td class="colon">:</td><td><span class="val">' + escape_html(d.roll_numbers) + '</span></td></tr>');
-    }
-
-    return '<html><head><title>Bundle Label Preview</title><style>' +
-        '@media print { .btn-panel { display: none !important; } @page { size: 4in 4in; margin: 0; } body { margin: 0; } }' +
-        'body { font-family: "Arial", sans-serif; margin: 0; padding: 0; text-align: center; background: #eee; }' +
-        '.btn-panel { padding: 10px; background: #eee; }' +
-        '.sticker { width: 4in; height: 4in; margin: 20px auto; border: 2px solid black; background: white; box-sizing: border-box; display: flex; flex-direction: column; overflow: hidden; }' +
-        '.inner-border { border: 2px solid black; margin: 6px; padding: 6px 10px; flex-grow: 1; display: flex; flex-direction: column; justify-content: space-between; overflow: hidden; }' +
-        '.header { text-align: center; border-bottom: 2px solid #333; padding-bottom: 4px; margin-bottom: 4px; }' +
-        '.company { font-size: 24px; font-weight: 900; }' +
-        '.email { font-size: 12px; font-weight: bold; color: #444; }' +
-        '.subheader { font-size: 17px; font-weight: 900; margin-top: 2px; }' +
-        'table { width: 100%; border-collapse: collapse; margin: 2px auto; }' +
-        'td { padding: 4px 0; text-align: left; vertical-align: middle; }' +
-        'td:nth-child(1) { width: 44%; padding-left: 8px; }' +
-        'td.colon { width: 5%; text-align: center; font-weight: bold; }' +
-        '.lbl { font-size: 15px; font-weight: 900; color: #333; }' +
-        '.val { font-size: 15px; font-weight: 900; color: #000; }' +
-        '.barcode-container { display: flex; justify-content: center; align-items: center; padding: 3px 0 2px 0; }' +
-        '#barcode { max-width: 100%; height: 55px; }' +
-        '</style></head><body>' +
-        '<div class="btn-panel"><button onclick="window.print()" style="padding:10px 20px; font-weight:bold; cursor:pointer;">PRINT</button><button onclick="window.close()" style="padding:10px 20px; margin-left:10px;">CLOSE</button></div>' +
-        '<div class="sticker"><div class="inner-border">' +
-        '<div class="header">' +
-            '<div class="company">' + escape_html(d.company) + '</div>' +
-            '<div class="email">' + escape_html(d.email) + '</div>' +
-            (d.quality_order ? '<div class="subheader">' + escape_html(d.quality_order) + '</div>' : '') +
-        '</div>' +
-        '<div class="table-container"><table>' + rows.join('') + '</table></div>' +
-        '<div class="barcode-container"><svg id="barcode"></svg></div>' +
-        '</div></div>' +
-        '<script src="https://cdn.jsdelivr.net/npm/jsbarcode@3.11.0/dist/JsBarcode.all.min.js"><\/script>' +
-        (d.barcode_data ? ('<script>JsBarcode("#barcode", "' + d.barcode_data + '", { format: "CODE128", displayValue: true, fontSize: 12, textMargin: 1, height: 55, width: 2.0, margin: 0 });<\/script>') : '') +
-        '</body></html>';
+    var qo = String((d && d.quality_order) || "").trim();
+    var parts = qo ? qo.split("|") : [];
+    var quality = String((parts[0] || "").trim() || "NON WOVEN FABRIC");
+    var partyCode = String((parts[1] || "").trim());
+    return get_grid_format(
+        {
+            company: (d && d.company) || "JayaShree Spun Bond",
+            quality: quality,
+            gsm: (d && d.gsm) || "",
+            color: (d && d.color) || "",
+            design: "",
+            job_work_type: "",
+            width_val: (d && d.width_val) || "",
+            item_code: "",
+            barcode_data: (d && (d.barcode_data || d.batch_no)) || "",
+            length: (d && d.length) || "",
+            gw: (d && d.gw) || "",
+            nw: (d && d.nw) || "",
+            batch_no: (d && d.batch_no) || "",
+            roll_no: (d && (d.roll_numbers || d.roll_no)) || "",
+            party_code: partyCode,
+            customer_name: "",
+        },
+        "default",
+        null
+    );
 }
 
 // ===== WASTAGE / PATTY LABEL (desk SPR + GSM Production Entry) =====
@@ -1461,12 +2345,12 @@ function _wastage_label_html(row, frm, table_field) {
     var item_code = String(row.item_code || "").trim();
     var item_name = String(row.item_name || "").trim();
     var quality = String(row.quality || "").trim();
-    var color = String(row.color || "").trim();
+    var color = String(spr_label_color_value(row, {}, frm) || row.color || "").trim();
     var gsm = row.gsm != null && row.gsm !== "" ? String(row.gsm) : "";
     if ((!quality || !color || !gsm) && (item_code || item_name)) {
         var specs = extract_details_enhanced(item_name, item_code);
         if (!quality && specs.quality) quality = specs.quality;
-        if (!color && specs.color) color = specs.color;
+        if (!color) color = String(spr_label_color_value(row, specs, frm) || specs.color || "").trim();
         if (!gsm && specs.gsm) gsm = String(specs.gsm);
     }
     if (!quality || !color || !gsm) {

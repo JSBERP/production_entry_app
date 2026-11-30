@@ -1,11 +1,115 @@
 import frappe
-from frappe.utils import cstr, flt
+from frappe.utils import cint, cstr, flt
 
 from erpnext.stock.doctype.stock_entry.stock_entry import StockEntry
 
 
 class SPRStockEntryOverride(StockEntry):
 	"""Stock Entry safeguards for Shaft Production Run generated entries."""
+
+	def _is_material_transfer(self) -> bool:
+		purpose = cstr(self.get("purpose") or "").strip()
+		ste_type = cstr(self.get("stock_entry_type") or "").strip()
+		if purpose == "Material Transfer":
+			return True
+		if ste_type == "Material Transfer":
+			return True
+		if ste_type and frappe.db.exists("Stock Entry Type", ste_type):
+			return cstr(frappe.db.get_value("Stock Entry Type", ste_type, "purpose") or "").strip() == "Material Transfer"
+		return False
+
+	def _preserve_manual_transfer_rates(self):
+		"""Snapshot Basic Rates the user typed on Material Transfer before core overwrites them."""
+		self.flags.pe_manual_transfer_rates = {}
+		if not self._is_material_transfer():
+			return
+		detail_meta = frappe.get_meta("Stock Entry Detail")
+		has_manual = detail_meta.has_field("set_basic_rate_manually")
+		has_zero = detail_meta.has_field("allow_zero_valuation_rate")
+		for d in self.get("items") or []:
+			if not d.get("s_warehouse"):
+				continue
+			rate = flt(d.get("basic_rate"))
+			# Mark every transfer row as manually rated so core skips SLE overwrite paths.
+			if has_manual:
+				d.set_basic_rate_manually = 1
+			# Core zeroes basic_rate when allow_zero is on AND rate > 0 — clear that combo.
+			if has_zero and rate > 0:
+				d.allow_zero_valuation_rate = 0
+			self.flags.pe_manual_transfer_rates[cint(d.idx)] = rate
+
+	def _restore_manual_transfer_rates(self):
+		preserved = getattr(self.flags, "pe_manual_transfer_rates", None) or {}
+		if not preserved:
+			return
+		detail_meta = frappe.get_meta("Stock Entry Detail")
+		has_zero = detail_meta.has_field("allow_zero_valuation_rate")
+		has_manual = detail_meta.has_field("set_basic_rate_manually")
+		for d in self.get("items") or []:
+			idx = cint(d.idx)
+			if idx not in preserved:
+				continue
+			d.basic_rate = flt(preserved[idx])
+			qty = flt(d.get("transfer_qty") or d.get("qty") or 0)
+			precision = d.precision("basic_amount") if hasattr(d, "precision") else 6
+			d.basic_amount = flt(qty * flt(d.basic_rate), precision)
+			if hasattr(d, "valuation_rate"):
+				d.valuation_rate = flt(d.basic_rate)
+			if has_manual:
+				d.set_basic_rate_manually = 1
+			if has_zero:
+				d.allow_zero_valuation_rate = 0 if flt(d.basic_rate) > 0 else 1
+
+	def set_rate_for_outgoing_items(self, reset_outgoing_rate=True, raise_error_if_no_rate=True):
+		"""Keep user-entered Basic Rate on Material Transfer (core would reset from SLE)."""
+		if self._is_material_transfer() and reset_outgoing_rate:
+			# Recalculate amounts only — do not pull SLE rates over typed values.
+			self._preserve_manual_transfer_rates()
+			outgoing_items_cost = 0.0
+			for d in self.get("items") or []:
+				if not d.s_warehouse:
+					continue
+				idx = cint(d.idx)
+				if idx in (getattr(self.flags, "pe_manual_transfer_rates", None) or {}):
+					d.basic_rate = flt(self.flags.pe_manual_transfer_rates[idx])
+				d.basic_amount = flt(flt(d.transfer_qty) * flt(d.basic_rate), d.precision("basic_amount"))
+				if not d.t_warehouse:
+					outgoing_items_cost += flt(d.basic_amount)
+			self._restore_manual_transfer_rates()
+			return outgoing_items_cost
+
+		self._preserve_manual_transfer_rates()
+		outgoing_items_cost = super().set_rate_for_outgoing_items(
+			reset_outgoing_rate=reset_outgoing_rate,
+			raise_error_if_no_rate=raise_error_if_no_rate,
+		)
+		self._restore_manual_transfer_rates()
+		return outgoing_items_cost
+
+	def set_basic_rate(self, *args, **kwargs):
+		self._preserve_manual_transfer_rates()
+		super().set_basic_rate(*args, **kwargs)
+		self._restore_manual_transfer_rates()
+
+	def get_stock_and_rate(self):
+		self._preserve_manual_transfer_rates()
+		super().get_stock_and_rate()
+		self._restore_manual_transfer_rates()
+
+	def _apply_material_transfer_rate_flags(self):
+		"""Before core zero-rate checks: keep typed rates / allow zero when still unset."""
+		if not self._is_material_transfer():
+			return
+		detail_meta = frappe.get_meta("Stock Entry Detail")
+		has_manual = detail_meta.has_field("set_basic_rate_manually")
+		has_zero = detail_meta.has_field("allow_zero_valuation_rate")
+		for d in self.get("items") or []:
+			rate = flt(d.get("basic_rate"))
+			if has_manual:
+				d.set_basic_rate_manually = 1
+			if has_zero:
+				# Positive rate must not keep allow_zero (core would zero the rate).
+				d.allow_zero_valuation_rate = 0 if rate > 0 else 1
 
 	def _is_spr_generated_entry(self) -> bool:
 		meta = frappe.get_meta("Stock Entry")
@@ -139,6 +243,8 @@ class SPRStockEntryOverride(StockEntry):
 	def validate(self):
 		self._normalize_spr_manufacture_context()
 		self._apply_unit_finished_goods_warehouse()
+		self._apply_material_transfer_rate_flags()
+		self._preserve_manual_transfer_rates()
 		if getattr(self.flags, "ignore_validate_work_order", False) or frappe.flags.get("spr_skip_wo_transfer_qty_validation"):
 			_wo = self.work_order
 			self.work_order = None
@@ -146,8 +252,12 @@ class SPRStockEntryOverride(StockEntry):
 				super().validate()
 			finally:
 				self.work_order = _wo
+			self._restore_manual_transfer_rates()
+			self._apply_material_transfer_rate_flags()
 			return
 		super().validate()
+		self._restore_manual_transfer_rates()
+		self._apply_material_transfer_rate_flags()
 
 	def validate_work_order(self):
 		if getattr(self.flags, "ignore_validate_work_order", False) or frappe.flags.get("spr_skip_wo_transfer_qty_validation"):

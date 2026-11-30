@@ -86,12 +86,176 @@ def clubbing_sheet_before_save(doc, method=None):
 	_fix_customers_from_so(doc)
 	_default_despatch_customer(doc)
 	_validate_shipping_address_required(doc)
+	_sync_party_location_from_shipping_address(doc)
+	_validate_item_order_codes_match_planning(doc)
 	_set_total_weight(doc)
 	_set_load_type(doc)
 	_validate_route_belt(doc)
 	_set_distances_and_loading_sequence(doc)
 	# Avoid noisy link validation when customer display names are off
 	doc.flags.ignore_links = True
+
+
+def clubbing_sheet_on_update(doc, method=None):
+	"""When Items rows are deleted (without Re-club/Release), free orphan Planning stamps.
+
+	Otherwise Get Sales Orders hides those codes / remaining widths forever.
+	"""
+	_free_stamps_for_removed_club_items(doc)
+
+
+def _free_stamps_for_removed_club_items(doc):
+	"""Clear PT stamps for planning rows that used to be on this club but are gone from items."""
+	club = cstr(doc.name or "").strip()
+	if not club or not frappe.db.has_column("Planning Table", "custom_clubbing_sheet"):
+		return
+	# Planning rows still linked from remaining items on this (or any) club
+	keep_ptrs = set()
+	for item in doc.get("items") or []:
+		ptr = cstr(
+			item.get("custom_planning_table_row") or item.get("planning_table_row") or ""
+		).strip()
+		if ptr:
+			keep_ptrs.add(ptr)
+	# Also keep if another Clubbing Sheet Item (other clubs) still links the PT row
+	stamped = frappe.db.sql(
+		"""
+		select name
+		from `tabPlanning Table`
+		where ifnull(custom_clubbing_sheet, '') = %s
+		""",
+		club,
+		as_dict=True,
+	) or []
+	to_clear = []
+	for row in stamped:
+		pt_name = cstr(row.name)
+		if pt_name in keep_ptrs:
+			continue
+		# Still on another club's item? leave alone (should not happen for this stamp)
+		if frappe.db.has_column("Clubbing Sheet Item", "custom_planning_table_row"):
+			still = frappe.db.sql(
+				"""
+				select name from `tabClubbing Sheet Item`
+				where ifnull(custom_planning_table_row, '') = %s
+				  and ifnull(docstatus, 0) < 2
+				limit 1
+				""",
+				pt_name,
+			)
+			if still:
+				continue
+		to_clear.append(pt_name)
+	if not to_clear:
+		return
+	try:
+		from production_entry.production_planning.clubbing_api import _clear_pt_stamps_for_names
+
+		_clear_pt_stamps_for_names(to_clear)
+	except Exception:
+		frappe.log_error(frappe.get_traceback(), "clubbing_on_update_stamp_clear")
+
+
+def _item_order_code(item) -> str:
+	"""Party / order code on a Clubbing Sheet Item (case-insensitive compare use .upper())."""
+	for key in ("party_code", "order_code", "custom_party_code", "custom_order_code"):
+		val = cstr(item.get(key) or "").strip()
+		if val:
+			return val
+	return ""
+
+
+def _planning_sheet_identity(planning_sheet=None, pt_name=None):
+	"""Return (planning_sheet, party_code, sales_order) for a PT row or sheet name."""
+	ps_name = cstr(planning_sheet or "").strip()
+	ptr = cstr(pt_name or "").strip()
+	if not ps_name and ptr and frappe.db.exists("Planning Table", ptr):
+		ps_name = cstr(frappe.db.get_value("Planning Table", ptr, "parent") or "").strip()
+	if not ps_name or not frappe.db.exists("Planning sheet", ps_name):
+		return "", "", ""
+	row = frappe.db.get_value(
+		"Planning sheet",
+		ps_name,
+		["party_code", "sales_order"],
+		as_dict=True,
+	) or {}
+	return (
+		ps_name,
+		cstr(row.get("party_code") or "").strip(),
+		cstr(row.get("sales_order") or "").strip(),
+	)
+
+
+def _validate_item_order_codes_match_planning(doc):
+	"""Hard rule: Clubbing item order code must match the linked Planning sheet party code.
+
+	Never allow a line for order A to point at Planning Table rows belonging to order B.
+	"""
+	mismatches = []
+	for item in doc.get("items") or []:
+		ptr = cstr(
+			item.get("custom_planning_table_row") or item.get("planning_table_row") or ""
+		).strip()
+		ps_hint = cstr(
+			item.get("custom_planning_sheet") or item.get("planning_sheet") or ""
+		).strip()
+		if not ptr and not ps_hint:
+			continue
+		ps_name, ps_party, ps_so = _planning_sheet_identity(planning_sheet=ps_hint, pt_name=ptr)
+		if not ps_name:
+			if ptr:
+				mismatches.append(
+					f"row {item.idx}: Planning Table Row {ptr} not found"
+				)
+			continue
+		item_party = _item_order_code(item)
+		item_so = cstr(item.get("sales_order") or "").strip()
+		# Prefer party/order code match; fall back to sales order when party blank on either side.
+		party_ok = (
+			(not item_party and not ps_party)
+			or (item_party and ps_party and item_party.upper() == ps_party.upper())
+		)
+		so_ok = (not item_so or not ps_so) or (item_so == ps_so)
+		if item_party and ps_party and item_party.upper() != ps_party.upper():
+			mismatches.append(
+				f"row {item.idx}: order {item_party} cannot use Planning sheet {ps_name} "
+				f"(party {ps_party})"
+			)
+		elif not party_ok and item_so and ps_so and item_so != ps_so:
+			mismatches.append(
+				f"row {item.idx}: Sales Order {item_so} cannot use Planning sheet {ps_name} "
+				f"(SO {ps_so})"
+			)
+		elif item_party and not ps_party and item_so and ps_so and not so_ok:
+			mismatches.append(
+				f"row {item.idx}: order {item_party} / SO {item_so} does not match "
+				f"Planning sheet {ps_name}"
+			)
+		# Keep CSI party_code aligned with the planning sheet when blank
+		if ps_party and not item_party and frappe.get_meta("Clubbing Sheet Item").has_field("party_code"):
+			item.party_code = ps_party
+		if ps_name and frappe.get_meta("Clubbing Sheet Item").has_field("custom_planning_sheet"):
+			if not cstr(item.get("custom_planning_sheet") or "").strip():
+				item.custom_planning_sheet = ps_name
+	if mismatches:
+		frappe.throw(
+			_("Clubbing Sheet order code must match the Planning sheet:\n{0}").format(
+				"\n".join(mismatches)
+			)
+		)
+
+
+def _sync_party_location_from_shipping_address(doc):
+	"""party_location = Address.city of the row's custom_shipping_address (not SO default)."""
+	if not frappe.db.has_column("Clubbing Sheet Item", "custom_shipping_address"):
+		return
+	for item in doc.get("items") or []:
+		ship = cstr(item.get("custom_shipping_address") or "").strip()
+		if not ship:
+			item.party_location = ""
+			continue
+		city = cstr(frappe.db.get_value("Address", ship, "city") or "").strip()
+		item.party_location = city
 
 
 def _validate_shipping_address_required(doc):
@@ -180,6 +344,13 @@ def _set_total_weight(doc):
 
 
 def _set_load_type(doc):
+	# Only Despatch Type = Booking owns Booking load/sequences.
+	# Do NOT sticky-keep load_type=Booking when the user switched Despatch Type to
+	# Outside / Local / Customer — that left every child row stuck on "Booking".
+	if cstr(doc.get("despatch_type")).strip() == "Booking":
+		doc.load_type = "Booking"
+		return
+
 	items = doc.get("items") or []
 	if not items:
 		doc.load_type = ""
@@ -362,6 +533,13 @@ def _set_distances_and_loading_sequence(doc):
 	if _loading_sequence_locked(doc):
 		return
 
+	# Booking sequences only when Despatch Type is Booking (not a stale Load Type).
+	if cstr(doc.get("despatch_type")).strip() == "Booking":
+		doc.load_type = "Booking"
+		for item in items:
+			item.loading_sequence = "Booking"
+		return
+
 	if cstr(doc.get("load_type")) == "Full Load":
 		for item in items:
 			item.loading_sequence = "Full Load"
@@ -413,6 +591,9 @@ def clubbing_sheet_before_submit(doc, method=None):
 	if not doc.get("items"):
 		return
 
+	# Always enforce order-code ↔ planning sheet match before stamping.
+	_validate_item_order_codes_match_planning(doc)
+
 	has_pt_club = frappe.db.has_column("Planning Table", "custom_clubbing_sheet")
 	has_psi_club = frappe.db.has_column("Planning sheet Item", "custom_clubbing_sheet")
 	if not has_pt_club and not has_psi_club:
@@ -427,7 +608,6 @@ def clubbing_sheet_before_submit(doc, method=None):
 	for item in doc.items:
 		seq = cstr(item.get("loading_sequence") or "").strip()
 		load_order = cint(item.get("idx") or 0)
-		ptr = cstr(item.get("planning_table_row") or item.get("custom_planning_table_row") or "").strip()
 
 		matches = _resolve_pt_rows_for_item(item, club_name=doc.name)
 		if not matches:
@@ -436,6 +616,14 @@ def clubbing_sheet_before_submit(doc, method=None):
 			continue
 
 		for m in matches:
+			# Vehicle-split copy: PT may already be stamped to Vehicle 1's Clubbing Sheet.
+			# Do not steal that stamp onto Vehicle 2.
+			if has_pt_club:
+				existing_club = cstr(
+					frappe.db.get_value("Planning Table", m.pt_name, "custom_clubbing_sheet") or ""
+				).strip()
+				if existing_club and existing_club != cstr(doc.name):
+					continue
 			_stamp_pt(
 				m.pt_name,
 				doc.name,
@@ -446,6 +634,8 @@ def clubbing_sheet_before_submit(doc, method=None):
 				despatch_sales_order=cstr(
 					item.get("custom_despatch_sales_order") or item.get("despatch_sales_order") or ""
 				).strip(),
+				expected_party=cstr(item.get("party_code") or item.get("order_code") or "").strip(),
+				expected_so=cstr(item.get("sales_order") or "").strip(),
 			)
 			if has_psi_club:
 				_stamp_psi_matching_pt(m.pt_name, m.parent, doc.name, seq, load_order)
@@ -461,6 +651,35 @@ def clubbing_sheet_before_submit(doc, method=None):
 def clubbing_sheet_on_cancel(doc, method=None):
 	"""Clear club ID / loading sequence from Planning when Clubbing Sheet is cancelled."""
 	_clear_stamps_for_club(doc.name)
+
+
+def clubbing_sheet_on_trash(doc, method=None):
+	"""Allow deleting a draft Clubbing Sheet that is only soft-linked from Despatch Approval.
+
+	ERPNext blocks delete when DA.custom_clubbing_sheet points here. Clear that link
+	(and planning stamps) so planners can remove a mistaken draft club.
+	"""
+	_clear_stamps_for_club(doc.name)
+	_clear_despatch_approval_club_links(doc.name)
+
+
+def _clear_despatch_approval_club_links(club_name):
+	club_name = cstr(club_name or "").strip()
+	if not club_name or not frappe.db.exists("DocType", "Despatch Approval"):
+		return 0
+	cleared = 0
+	for col in ("custom_clubbing_sheet", "clubbing_sheet"):
+		if not frappe.db.has_column("Despatch Approval", col):
+			continue
+		names = frappe.db.sql(
+			f"select name from `tabDespatch Approval` where ifnull(`{col}`, '') = %s",
+			(club_name,),
+			pluck="name",
+		) or []
+		for nm in names:
+			frappe.db.set_value("Despatch Approval", nm, col, "", update_modified=False)
+			cleared += 1
+	return cleared
 
 
 @frappe.whitelist()
@@ -504,16 +723,37 @@ def _clear_stamps_for_club(club_name):
 	return cleared
 
 
+def _pt_matches_item_order(pt_name, item) -> bool:
+	"""True only when Planning Table's sheet party/SO matches the Clubbing item order."""
+	_ps, ps_party, ps_so = _planning_sheet_identity(pt_name=pt_name)
+	item_party = _item_order_code(item)
+	item_so = cstr(item.get("sales_order") or "").strip()
+	if item_party and ps_party and item_party.upper() != ps_party.upper():
+		return False
+	if item_so and ps_so and item_so != ps_so:
+		return False
+	# Require at least one identity key when the sheet has one
+	if ps_party and not item_party and not (item_so and ps_so and item_so == ps_so):
+		return False
+	return True
+
+
 def _resolve_pt_rows_for_item(item, club_name=""):
-	"""Resolve exact Planning Table row(s). Never stamp whole SO / party."""
+	"""Resolve exact Planning Table row(s). Never stamp whole SO / party.
+
+	Always require the Planning sheet party_code / sales_order to match the
+	Clubbing Sheet Item — never stamp a foreign order's board row.
+	"""
 	ptr = cstr(item.get("planning_table_row") or item.get("custom_planning_table_row") or "").strip()
 	if ptr and frappe.db.exists("Planning Table", ptr):
+		if not _pt_matches_item_order(ptr, item):
+			return []
 		parent = frappe.db.get_value("Planning Table", ptr, "parent")
 		return [frappe._dict(pt_name=ptr, parent=parent)]
 
 	# Fallback: unique match by SO/party + weight + rolls (+ gsm if present)
 	so = cstr(item.get("sales_order") or "").strip()
-	party = cstr(item.get("party_code") or "").strip()
+	party = _item_order_code(item)
 	planning_sheet = cstr(item.get("planning_sheet") or item.get("custom_planning_sheet") or "").strip()
 	weight = flt(item.get("weight_kgs"))
 	rolls = flt(item.get("no_of_rolls"))
@@ -522,7 +762,7 @@ def _resolve_pt_rows_for_item(item, club_name=""):
 	color = cstr(item.get("color") or "").strip()
 
 	sql = """
-		select pt.name as pt_name, pt.parent
+		select pt.name as pt_name, pt.parent, ps.party_code as ps_party, ps.sales_order as ps_so
 		from `tabPlanning Table` pt
 		inner join `tabPlanning sheet` ps on ps.name = pt.parent
 		where ifnull(pt.custom_movement_type, '') = 'Despatch'
@@ -532,17 +772,23 @@ def _resolve_pt_rows_for_item(item, club_name=""):
 	"""
 	args = {"wt": weight, "rolls": rolls}
 
-	if planning_sheet:
-		sql += " and ps.name = %(ps)s"
-		args["ps"] = planning_sheet
+	# Always constrain by order identity — never by planning_sheet alone
+	# (a wrong sheet name would otherwise stamp foreign Despatch rows).
+	if party:
+		sql += " and upper(ifnull(ps.party_code, '')) = %(party)s"
+		args["party"] = party.upper()
 	elif so:
 		sql += " and ps.sales_order = %(so)s"
 		args["so"] = so
-	elif party:
-		sql += " and ps.party_code = %(party)s"
-		args["party"] = party
 	else:
 		return []
+
+	if planning_sheet:
+		sql += " and ps.name = %(ps)s"
+		args["ps"] = planning_sheet
+		# Extra guard: sheet party must still match when both known
+		if party:
+			sql += " and upper(ifnull(ps.party_code, '')) = %(party)s"
 
 	if frappe.db.has_column("Planning Table", "custom_clubbing_sheet"):
 		sql += """
@@ -566,12 +812,36 @@ def _resolve_pt_rows_for_item(item, club_name=""):
 	rows = frappe.db.sql(sql, args, as_dict=True) or []
 	# Only accept exact unique match — never stamp multiple ambiguous rows
 	if len(rows) == 1:
-		return rows
+		return [frappe._dict(pt_name=rows[0].pt_name, parent=rows[0].parent)]
 	return []
 
 
-def _stamp_pt(pt_name, club_name, seq, load_order, has_pt_club, despatch_customer="", despatch_sales_order=""):
+def _stamp_pt(
+	pt_name,
+	club_name,
+	seq,
+	load_order,
+	has_pt_club,
+	despatch_customer="",
+	despatch_sales_order="",
+	expected_party="",
+	expected_so="",
+):
 	if not has_pt_club:
+		return
+	# Final safety: never write a Clubbing Sheet onto a foreign order's planning row.
+	_ps, ps_party, ps_so = _planning_sheet_identity(pt_name=pt_name)
+	exp_party = cstr(expected_party or "").strip()
+	exp_so = cstr(expected_so or "").strip()
+	if exp_party and ps_party and exp_party.upper() != ps_party.upper():
+		frappe.logger("clubbing").warning(
+			f"Skip stamp {club_name} on {pt_name}: party {ps_party} != {exp_party}"
+		)
+		return
+	if exp_so and ps_so and exp_so != ps_so:
+		frappe.logger("clubbing").warning(
+			f"Skip stamp {club_name} on {pt_name}: SO {ps_so} != {exp_so}"
+		)
 		return
 	vals = {"custom_clubbing_sheet": club_name}
 	if frappe.db.has_column("Planning Table", "custom_loading_sequence"):

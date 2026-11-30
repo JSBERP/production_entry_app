@@ -1,0 +1,45 @@
+{
+ "actions": [],
+ "creation": "2026-11-25 16:00:00.000000",
+ "doctype": "DocType",
+ "editable_grid": 1,
+ "engine": "InnoDB",
+ "field_order": [
+  "maintenance_type",
+  "interval_tons"
+ ],
+ "fields": [
+  {
+   "columns": 2,
+   "fieldname": "maintenance_type",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "label": "Type",
+   "options": "Die Change\nMesh 1 Change\nMesh 2 Change",
+   "reqd": 1
+  },
+  {
+   "columns": 2,
+   "fieldname": "interval_tons",
+   "fieldtype": "Float",
+   "in_list_view": 1,
+   "label": "Interval Tons",
+   "non_negative": 1,
+   "precision": "2",
+   "reqd": 1
+  }
+ ],
+ "index_web_pages_for_search": 0,
+ "istable": 1,
+ "links": [],
+ "modified": "2026-11-25 16:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Production Planning",
+ "name": "Workstation Maintenance Interval",
+ "owner": "Administrator",
+ "permissions": [],
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": [],
+ "track_changes": 1
+}

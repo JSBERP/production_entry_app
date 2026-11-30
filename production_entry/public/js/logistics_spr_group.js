@@ -90,10 +90,17 @@ export function resolveMemberForBatch(groupRow, batch) {
 
 export function buildLogisticsSubmitLines(selection, mode) {
 	const lines = [];
+	const seenBatches = new Set();
 	const canField = mode === "despatch" ? "can_despatch" : "can_transfer";
 	Object.values(selection || {}).forEach((s) => {
 		const groupRow = s.row;
 		(s.batches || []).forEach((b) => {
+			const batchNo = String(b?.batch_no || "").trim();
+			if (!batchNo) return;
+			const batchKey = batchNo.toUpperCase();
+			// Same roll can be selected under multiple planning rows for one SPR/order.
+			if (seenBatches.has(batchKey)) return;
+			seenBatches.add(batchKey);
 			const member = resolveMemberForBatch(groupRow, b);
 			if (member && member[canField] === false) return;
 			lines.push({
@@ -102,9 +109,13 @@ export function buildLogisticsSubmitLines(selection, mode) {
 				party_code: member.party_code,
 				customer_name: member.customer_name,
 				item_code: b.item_code || member.item_code,
+				quality: b.quality || member.quality || groupRow.quality || "",
+				color: b.color || b.colour || member.color || member.colour || groupRow.color || "",
+				gsm: b.gsm || member.gsm || groupRow.gsm || 0,
+				width_inch: b.width_inch || member.width_inch || groupRow.width_inch || 0,
 				unit: member.unit,
 				spr_name: member.spr_name || groupRow.spr_name,
-				batch_no: b.batch_no,
+				batch_no: batchNo,
 				net_weight: b.net_weight || b.qty,
 				qty: Math.max(parseFloat(b.qty) || 0, 1),
 				uom: "Kg",

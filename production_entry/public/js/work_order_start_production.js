@@ -23,6 +23,15 @@ function wo_item_process_code(itemCode) {
 	return digits.length >= 3 ? digits.slice(0, 3) : '';
 }
 
+function wo_is_printed_bopp_roll_item(itemCode) {
+	const ic = cstr(itemCode || '').trim().toUpperCase();
+	return ic.startsWith('PB-');
+}
+
+function wo_is_roll_pick_item(itemCode) {
+	return wo_is_fabric_roll_item(itemCode) || wo_is_printed_bopp_roll_item(itemCode);
+}
+
 function wo_is_fabric_roll_item(itemCode) {
 	const ic = cstr(itemCode || '').trim().toUpperCase();
 	if (!ic) return false;
@@ -53,7 +62,7 @@ function wo_fabric_rm_rows(frm) {
 	for (let i = 0; i < rows.length; i++) {
 		const r = rows[i];
 		const ic = cstr(r.item_code || '');
-		if (!wo_is_fabric_roll_item(ic) || flt(r.required_qty) <= 0) {
+		if (!wo_is_roll_pick_item(ic) || flt(r.required_qty) <= 0) {
 			continue;
 		}
 		const req = flt(r.required_qty);
@@ -187,7 +196,7 @@ function wo_open_fabric_batch_pick_dialog(frm) {
 			'<div class="wo-fabric-pick" style="max-height:72vh;overflow-y:auto;padding-right:4px">' +
 			'<p class="text-muted small">' +
 			__(
-				'Tick complete fabric rolls. Total can be more or less than BOM remaining. PP and other raw materials transfer automatically.'
+				'Tick the rolls for each item below. Fabric and printed BOPP are listed separately. Total can be more or less than BOM remaining. PP and other raw materials transfer automatically.'
 			) +
 			'</p>';
 
@@ -269,14 +278,14 @@ function wo_open_fabric_batch_pick_dialog(frm) {
 
 		/* ---- dialog ---- */
 		const d = new frappe.ui.Dialog({
-			title: __('Select fabric batches for WO transfer'),
+			title: __('Select rolls for each item'),
 			fields: [{ fieldtype: 'HTML', fieldname: 'wo_fabric_html' }],
 			size: 'extra-large',
 			primary_action_label: __('Start Transfer'),
 			primary_action: function () {
 				const payload = lp_all_picks();
 				if (!payload.length) {
-					frappe.msgprint(__('Tick the fabric rolls to send to WIP, then Start Transfer.'));
+					frappe.msgprint(__('Tick the rolls for each item, then Start Transfer.'));
 					return;
 				}
 				d.hide();
@@ -548,7 +557,8 @@ frappe.ui.form.on('Work Order', {
 							frappe.dom.freeze(__('Closing Order...'));
 							frappe
 								.call({
-									method: 'return_unused_material',
+									method:
+										'production_entry.production_planning.work_order_return_unused.return_unused_material',
 									args: { work_order: frm.doc.name },
 								})
 								.then(function (r) {

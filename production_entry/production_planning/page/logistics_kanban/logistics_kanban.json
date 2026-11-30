@@ -8,7 +8,11 @@
  "roles": [
   {"role": "System Manager"},
   {"role": "Manufacturing Manager"},
-  {"role": "Manufacturing User"}
+  {"role": "Manufacturing User"},
+  {"role": "Despatch Executive"},
+  {"role": "Dispatch Team"},
+  {"role": "Stock User"},
+  {"role": "Co-ordinator"}
  ],
  "standard": "Yes",
  "title": "Logistics Kanban"

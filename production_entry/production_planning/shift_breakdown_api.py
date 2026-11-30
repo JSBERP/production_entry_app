@@ -9,9 +9,11 @@ from frappe.utils import getdate, now_datetime
 
 
 BREAKDOWN_REASONS = [
+	"Die Change",
+	"Mesh 1 Change",
+	"Mesh 2 Change",
 	"Mesh Change",
 	"Mesh Clean",
-	"Die Change",
 	"Die Clean",
 	"Breakdown - Partial",
 	"Breakdown - Full",

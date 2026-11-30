@@ -1,7 +1,155 @@
 // Transfer STE: barcode scans update scanned_qty only; approved qty stays fixed.
 
 function _is_material_transfer(frm) {
-	return (frm.doc.stock_entry_type || "").trim() === "Material Transfer";
+	const ste = (frm.doc.stock_entry_type || "").trim();
+	const purpose = (frm.doc.purpose || "").trim();
+	return ste === "Material Transfer" || purpose === "Material Transfer";
+}
+
+/** Material Transfer: unlock Basic Rate (core marks it read-only except Material Receipt). */
+function _enable_manual_basic_rate_on_transfer(frm) {
+	if (!_is_material_transfer(frm) || cint(frm.doc.docstatus) !== 0) return;
+	const grid = frm.fields_dict.items && frm.fields_dict.items.grid;
+	if (!grid) return;
+	const hasManual = frappe.meta.has_field("Stock Entry Detail", "set_basic_rate_manually");
+	try {
+		// Core stock_entry.js sets basic_rate read_only=1 for non-Receipt purposes.
+		grid.update_docfield_property("basic_rate", "read_only", 0);
+		if (hasManual) {
+			grid.update_docfield_property("set_basic_rate_manually", "read_only", 0);
+			grid.update_docfield_property("set_basic_rate_manually", "hidden", 0);
+			grid.update_docfield_property("set_basic_rate_manually", "in_list_view", 1);
+		}
+	} catch (e) {
+		/* older grid API */
+	}
+	(frm.doc.items || []).forEach((row) => {
+		if (!row || !row.name) return;
+		if (hasManual && !cint(row.set_basic_rate_manually)) {
+			row.set_basic_rate_manually = 1;
+		}
+		const gr = grid.grid_rows_by_docname && grid.grid_rows_by_docname[row.name];
+		if (gr && gr.toggle_editable) {
+			gr.toggle_editable("basic_rate", true);
+		}
+	});
+	_patch_ste_rate_fetch_for_transfer(frm);
+}
+
+/** Stop core set_basic_rate / get_warehouse_details from wiping typed rates. */
+function _patch_ste_rate_fetch_for_transfer(frm) {
+	if (!_is_material_transfer(frm) || frm._pe_mt_rate_patched) return;
+	frm._pe_mt_rate_patched = true;
+
+	const origSet = frm.events.set_basic_rate;
+	frm.events.set_basic_rate = function (f, cdt, cdn) {
+		if (!_is_material_transfer(f)) {
+			return origSet && origSet.apply(this, arguments);
+		}
+		const item = locals[cdt][cdn];
+		if (!item) return;
+		// Keep whatever is on the row (user typed / already set).
+		item.transfer_qty = flt(item.qty) * flt(item.conversion_factor || 1);
+		if (frappe.meta.has_field("Stock Entry Detail", "set_basic_rate_manually")) {
+			item.set_basic_rate_manually = 1;
+		}
+		if (f.events.calculate_basic_amount) {
+			f.events.calculate_basic_amount(f, item);
+		}
+	};
+
+	const origWh = frm.events.get_warehouse_details;
+	frm.events.get_warehouse_details = function (f, cdt, cdn) {
+		if (!_is_material_transfer(f)) {
+			return origWh && origWh.apply(this, arguments);
+		}
+		const child = locals[cdt][cdn];
+		if (!child || child.bom_no) return;
+		const keepRate = flt(child.basic_rate);
+		const keepManual = cint(child.set_basic_rate_manually);
+		return frappe.call({
+			method: "erpnext.stock.doctype.stock_entry.stock_entry.get_warehouse_details",
+			args: {
+				args: {
+					item_code: child.item_code,
+					warehouse: cstr(child.s_warehouse) || cstr(child.t_warehouse),
+					transfer_qty: child.transfer_qty,
+					serial_and_batch_bundle: child.serial_and_batch_bundle,
+					qty: child.s_warehouse ? -1 * child.transfer_qty : child.transfer_qty,
+					posting_date: f.doc.posting_date,
+					posting_time: f.doc.posting_time,
+					company: f.doc.company,
+					voucher_type: f.doc.doctype,
+					voucher_no: child.name,
+					allow_zero_valuation: 1,
+				},
+			},
+			callback: function (r) {
+				if (r.exc || !r.message) return;
+				frappe.model.set_value(cdt, cdn, "actual_qty", r.message.actual_qty || 0.0);
+				// Only fill rate when user has not typed one yet.
+				if (!(keepManual || keepRate > 0)) {
+					frappe.model.set_value(cdt, cdn, "basic_rate", r.message.basic_rate || 0.0);
+				} else {
+					frappe.model.set_value(cdt, cdn, "basic_rate", keepRate);
+					if (frappe.meta.has_field("Stock Entry Detail", "set_basic_rate_manually")) {
+						frappe.model.set_value(cdt, cdn, "set_basic_rate_manually", 1);
+					}
+				}
+				if (f.events.calculate_basic_amount) {
+					f.events.calculate_basic_amount(f, locals[cdt][cdn]);
+				}
+			},
+		});
+	};
+}
+
+function _mark_row_manual_basic_rate(frm, cdt, cdn) {
+	if (!_is_material_transfer(frm)) return;
+	const row = locals[cdt] && locals[cdt][cdn];
+	if (!row) return;
+	if (frappe.meta.has_field("Stock Entry Detail", "set_basic_rate_manually")) {
+		row.set_basic_rate_manually = 1;
+	}
+	const rate = flt(row.basic_rate);
+	const qty = flt(row.transfer_qty || row.qty);
+	row.basic_amount = flt(rate * qty);
+	if (frappe.meta.has_field("Stock Entry Detail", "valuation_rate")) {
+		row.valuation_rate = rate;
+	}
+	// Never combine allow_zero + positive rate (core zeroes the rate).
+	if (frappe.meta.has_field("Stock Entry Detail", "allow_zero_valuation_rate")) {
+		row.allow_zero_valuation_rate = rate > 0 ? 0 : 1;
+	}
+	if (frm.events && frm.events.calculate_basic_amount) {
+		frm.events.calculate_basic_amount(frm, row);
+	}
+}
+
+function _apply_bulk_basic_rate(frm) {
+	if (!_is_material_transfer(frm) || cint(frm.doc.docstatus) !== 0) return;
+	frappe.prompt(
+		[
+			{
+				fieldname: "basic_rate",
+				label: __("Basic Rate for all rows"),
+				fieldtype: "Currency",
+				reqd: 1,
+			},
+		],
+		(values) => {
+			const rate = flt(values.basic_rate);
+			(frm.doc.items || []).forEach((row) => {
+				if (!row || !row.name) return;
+				frappe.model.set_value(row.doctype, row.name, "basic_rate", rate);
+				_mark_row_manual_basic_rate(frm, row.doctype, row.name);
+			});
+			frm.refresh_field("items");
+			frappe.show_alert({ message: __("Basic Rate {0} applied to all rows", [rate]), indicator: "green" });
+		},
+		__("Set Basic Rate"),
+		__("Apply")
+	);
 }
 
 function _externalTransferFieldname() {
@@ -99,8 +247,55 @@ function _bind_scan_input(frm) {
 	});
 }
 
+function _showTransferLoadGatePopup(frm, reason) {
+	if (frm._pe_load_gate_open) return;
+	frm._pe_load_gate_open = true;
+	try {
+		frappe.utils.play_sound("error");
+	} catch (e) {
+		/* ignore */
+	}
+	const paused = reason === "paused";
+	const d = new frappe.ui.Dialog({
+		title: paused ? __("Continue Loading") : __("Start Loading"),
+		fields: [{ fieldtype: "HTML", fieldname: "load_gate_html" }],
+		primary_action_label: paused ? __("Continue Loading") : __("Start Loading"),
+		primary_action() {
+			d.hide();
+			_setTransferLoad(frm, paused ? "continue" : "start");
+		},
+		secondary_action_label: __("Cancel"),
+		secondary_action() {
+			d.hide();
+		},
+	});
+	d.$body.html(
+		'<div style="text-align:center;padding:12px 8px;">' +
+			'<div style="font-size:16px;font-weight:700;color:#9a3412;margin-bottom:8px;">' +
+			frappe.utils.escape_html(
+				paused
+					? __("Loading is paused. Select Continue Loading before scanning rolls.")
+					: __("Select Start Loading before scanning rolls.")
+			) +
+			"</div></div>"
+	);
+	d.on_hide = () => {
+		frm._pe_load_gate_open = false;
+	};
+	d.show();
+}
+
+function _ensureTransferLoadAllowsScan(frm) {
+	if (!_is_logistics_material_transfer(frm)) return true;
+	const st = ((frm._pe_load_session && frm._pe_load_session.status) || "idle").toLowerCase();
+	if (st === "running") return true;
+	_showTransferLoadGatePopup(frm, st === "paused" ? "paused" : "idle");
+	return false;
+}
+
 function _run_transfer_scan(frm, barcode) {
 	if (!barcode || !_is_logistics_material_transfer(frm)) return;
+	if (!_ensureTransferLoadAllowsScan(frm)) return;
 	if (frm._pe_scan_busy) return;
 	frm._pe_scan_busy = true;
 	const done = () => {
@@ -120,6 +315,11 @@ function _run_transfer_scan(frm, barcode) {
 		args: { stock_entry: frm.doc.name, barcode: barcode },
 		callback: function (r) {
 			const msg = r.message || {};
+			if (msg.need_loading) {
+				_showTransferLoadGatePopup(frm, msg.load_status === "paused" ? "paused" : "idle");
+				done();
+				return;
+			}
 			if (!msg.ok) {
 				_scan_locally(frm, barcode);
 				done();
@@ -243,6 +443,7 @@ function _find_transfer_row_for_barcode(frm, barcode) {
 }
 
 function _scan_locally(frm, barcode) {
+	if (!_ensureTransferLoadAllowsScan(frm)) return;
 	const existing_row = _find_transfer_row_for_barcode(frm, barcode);
 	if (!existing_row) {
 		frappe.msgprint({
@@ -362,6 +563,13 @@ frappe.ui.form.on("Stock Entry", {
 		_protect_transfer_row_qty(frm);
 		_bind_scan_input(frm);
 		_applyTransferToCompanyFieldAccess(frm);
+		_enable_manual_basic_rate_on_transfer(frm);
+		// Core stock_entry_type handler re-locks basic_rate after refresh — unlock again.
+		setTimeout(() => _enable_manual_basic_rate_on_transfer(frm), 300);
+
+		if (frm.doc.docstatus === 0 && _is_material_transfer(frm)) {
+			frm.add_custom_button(__("Set Basic Rate (All Rows)"), () => _apply_bulk_basic_rate(frm));
+		}
 
 		const logistics = _is_logistics_material_transfer(frm);
 		const co = (frm.doc.custom_transfer_to_company || "").trim();
@@ -431,6 +639,33 @@ frappe.ui.form.on("Stock Entry", {
 		}
 
 		_refreshTransferLoad(frm);
+	},
+
+	stock_entry_type(frm) {
+		setTimeout(() => _enable_manual_basic_rate_on_transfer(frm), 200);
+	},
+
+	purpose(frm) {
+		setTimeout(() => _enable_manual_basic_rate_on_transfer(frm), 200);
+	},
+
+	validate(frm) {
+		if (!_is_material_transfer(frm) || !frm.doc.items) return;
+		const hasManual = frappe.meta.has_field("Stock Entry Detail", "set_basic_rate_manually");
+		const hasZero = frappe.meta.has_field("Stock Entry Detail", "allow_zero_valuation_rate");
+		(frm.doc.items || []).forEach((row) => {
+			if (!row) return;
+			const rate = flt(row.basic_rate);
+			if (hasManual) row.set_basic_rate_manually = 1;
+			row.basic_amount = flt(rate * flt(row.transfer_qty || row.qty));
+			if (frappe.meta.has_field("Stock Entry Detail", "valuation_rate")) {
+				row.valuation_rate = rate;
+			}
+			if (hasZero) {
+				// Positive rate: must NOT set allow_zero (core zeroes the rate).
+				row.allow_zero_valuation_rate = rate > 0 ? 0 : 1;
+			}
+		});
 	},
 
 	before_submit(frm) {
@@ -623,34 +858,20 @@ function _showTransferRemovedRolls(frm) {
 		freeze_message: __("Loading removed rolls…"),
 		callback(r) {
 			const rolls = (r.message && r.message.rolls) || [];
-			const esc = (v) => frappe.utils.escape_html(String(v || "—"));
-			let html = `<p style="margin:8px 0;color:#64748b">${__("No rolls have been removed.")}</p>`;
-			if (rolls.length) {
-				const body = rolls
-					.map(
-						(row) => `<tr>
-							<td>${esc(row.batch_no)}</td>
-							<td>${esc(row.party_code)}</td>
-							<td>${esc(row.item_code)}</td>
-							<td>${esc(row.removed_by)}</td>
-							<td>${esc(row.removed_at)}</td>
-						</tr>`
-					)
-					.join("");
-				html = `<table class="table table-bordered table-sm" style="margin:0">
-					<thead><tr>
-						<th>${__("Roll")}</th>
-						<th>${__("Order")}</th>
-						<th>${__("Item")}</th>
-						<th>${__("Removed by")}</th>
-						<th>${__("Removed at")}</th>
-					</tr></thead>
-					<tbody>${body}</tbody>
-				</table>`;
+			if (typeof jsb_show_removed_rolls_dialog === "function") {
+				const orderCodes = [];
+				(frm.doc.items || []).forEach((row) => {
+					const oc = String(row.custom_order_code || row.order_code || "").trim();
+					if (oc && orderCodes.indexOf(oc) === -1) orderCodes.push(oc);
+				});
+				const headerOc = String(frm.doc.custom_order_code || frm.doc.order_code || "").trim();
+				jsb_show_removed_rolls_dialog({
+					rolls,
+					order_code: headerOc || orderCodes.join(", "),
+				});
+				return;
 			}
-			const d = new frappe.ui.Dialog({ title: __("Removed Rolls"), size: "large" });
-			d.$body.html(html);
-			d.show();
+			frappe.msgprint(__("Roll dialog not loaded — hard refresh (Ctrl+Shift+R)."));
 		},
 	});
 }
@@ -661,6 +882,35 @@ frappe.ui.form.on("Stock Entry Detail", {
 	},
 	custom_scanned_qty(frm, cdt, cdn) {
 		_syncManualScannedQty(frm, cdt, cdn, "custom_scanned_qty");
+	},
+	basic_rate(frm, cdt, cdn) {
+		_mark_row_manual_basic_rate(frm, cdt, cdn);
+	},
+	s_warehouse(frm, cdt, cdn) {
+		if (!_is_material_transfer(frm)) return;
+		const row = locals[cdt] && locals[cdt][cdn];
+		if (!row) return;
+		// Core clears allow_zero when s_warehouse is set — restore for zero-rate rows only.
+		if (frappe.meta.has_field("Stock Entry Detail", "set_basic_rate_manually")) {
+			row.set_basic_rate_manually = 1;
+		}
+		if (frappe.meta.has_field("Stock Entry Detail", "allow_zero_valuation_rate")) {
+			row.allow_zero_valuation_rate = flt(row.basic_rate) > 0 ? 0 : 1;
+		}
+	},
+	items_add(frm) {
+		_enable_manual_basic_rate_on_transfer(frm);
+	},
+	form_render(frm, cdt, cdn) {
+		if (!_is_material_transfer(frm) || frm.doc.docstatus !== 0) return;
+		const grid = frm.fields_dict.items && frm.fields_dict.items.grid;
+		const gr = grid && grid.grid_rows_by_docname && grid.grid_rows_by_docname[cdn];
+		if (gr && gr.toggle_editable) {
+			gr.toggle_editable("basic_rate", true);
+		}
+		if (frappe.meta.has_field("Stock Entry Detail", "set_basic_rate_manually")) {
+			frappe.model.set_value(cdt, cdn, "set_basic_rate_manually", 1);
+		}
 	},
 	qty: function (frm, cdt, cdn) {
 		let row = frappe.get_doc(cdt, cdn);

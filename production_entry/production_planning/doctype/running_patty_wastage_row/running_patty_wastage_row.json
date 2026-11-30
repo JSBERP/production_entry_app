@@ -6,6 +6,7 @@
  "engine": "InnoDB",
  "field_order": [
   "job_id",
+  "entry_pass_no",
   "quality",
   "color",
   "gsm",
@@ -13,10 +14,13 @@
   "meter_per_roll",
   "no_of_shafts",
   "wastage",
+  "one_shaft_gross",
+  "manual_wastage_kg",
   "recycle_to_next"
  ],
  "fields": [
   {"fieldname": "job_id", "fieldtype": "Data", "in_list_view": 1, "label": "Job ID"},
+  {"fieldname": "entry_pass_no", "fieldtype": "Int", "in_list_view": 1, "label": "Shaft No"},
   {"fieldname": "quality", "fieldtype": "Data", "in_list_view": 1, "label": "Quality"},
   {"fieldname": "color", "fieldtype": "Data", "label": "Color"},
   {"fieldname": "gsm", "fieldtype": "Int", "label": "GSM"},
@@ -24,6 +28,8 @@
   {"fieldname": "meter_per_roll", "fieldtype": "Float", "label": "Meter / Roll"},
   {"fieldname": "no_of_shafts", "fieldtype": "Int", "label": "No of Shafts"},
   {"fieldname": "wastage", "fieldtype": "Float", "label": "Wastage"},
+  {"fieldname": "one_shaft_gross", "fieldtype": "Float", "label": "Auto Wastage (Kg)"},
+  {"fieldname": "manual_wastage_kg", "fieldtype": "Float", "in_list_view": 1, "label": "Manual Wastage (Kg)"},
   {"fieldname": "recycle_to_next", "fieldtype": "Check", "in_list_view": 1, "label": "Recycle to Next"}
  ],
  "index_web_pages_for_search": 1,

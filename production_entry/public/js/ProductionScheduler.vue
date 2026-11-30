@@ -1615,6 +1615,50 @@ function kg3(kg) {
   return Number((Number(kg) || 0).toFixed(3));
 }
 
+/** Produced / available for a board or pull-list row (kg). */
+function getItemProducedAvailable(item = {}) {
+  const totalQty = Number(item.qty || 0);
+  const producedQty = Number(
+    item.actual_production_weight_kgs ||
+      item.total_achieved_weight_kgs ||
+      item.produced_qty ||
+      0
+  );
+  const availableQty = Math.max(totalQty - producedQty, 0);
+  return { totalQty, producedQty, availableQty };
+}
+
+/**
+ * Confirm before moving partly-produced orders (produced > 0 && available > 0).
+ * Only available qty may be pushed; produced stays on the current date.
+ */
+function confirmPartialProducedMove(rows, onConfirm) {
+  const partial = (rows || []).filter(
+    (r) =>
+      Number(r.producedQty ?? r.produced ?? 0) > 0 &&
+      Number(r.availableQty ?? r.available ?? 0) > 0
+  );
+  if (!partial.length) {
+    onConfirm();
+    return;
+  }
+  const lines = partial
+    .map((r) => {
+      const label = r.label || r.itemName || r.name || "Order";
+      const produced = Number(r.producedQty ?? r.produced ?? 0);
+      const available = Number(r.availableQty ?? r.available ?? 0);
+      const pushQty = Number(
+        r.qty != null && r.qty !== "" ? r.qty : available
+      );
+      return `• ${frappe.utils.escape_html(String(label))}: Produced <b>${kg3(produced)}</b> kg · Available <b>${kg3(available)}</b> kg · Push <b>${kg3(pushQty)}</b> kg`;
+    })
+    .join("<br>");
+  frappe.confirm(
+    `Some selected orders are partly produced.<br><br>${lines}<br><br>Only the <b>available</b> qty will be moved. Produced qty stays on the current date.<br><br>Continue?`,
+    onConfirm
+  );
+}
+
 function formatBoardCardMain(kg) {
   const k = Number(kg) || 0;
   if (boardUsesKgPrimaryDisplay() && k < BOARD_KG_PRIMARY_THRESHOLD) {
@@ -2139,8 +2183,76 @@ function openPullOrdersDialog() {
                 frappe.msgprint("Please select at least one order.");
                 return;
             }
+            const leftover = [];
+            const fullyProduced = [];
+            for (const s of selected) {
+              const availableQty = Number(
+                s.availableQty != null ? s.availableQty : 0
+              );
+              const producedQty = Number(s.producedQty || 0);
+              const totalQty = Number(s.totalQty || s.qty || 0);
+              const label = s.label || s.itemName;
+              if (availableQty > 0) {
+                let qty = Number(s.qty) || 0;
+                if (qty > availableQty) qty = availableQty;
+                if (qty <= 0) continue;
+                leftover.push({
+                  itemName: s.itemName,
+                  qty,
+                  producedQty,
+                  availableQty,
+                  label,
+                });
+              } else if (totalQty > 0) {
+                // Available 0 — still allow moving the whole planning row (overnight re-date).
+                fullyProduced.push({
+                  itemName: s.itemName,
+                  qty: totalQty,
+                  producedQty,
+                  availableQty: 0,
+                  totalQty,
+                  label,
+                  moveFull: true,
+                });
+              }
+            }
+            if (!leftover.length && !fullyProduced.length) {
+              frappe.msgprint("Nothing to move for the current selection.");
+              return;
+            }
             const targetUnit = d.get_value('target_unit');
-            handleMoveOrders(selected, firstBoardFilterDate(), targetUnit, d);
+            const runMove = () => {
+              const payload = [
+                ...leftover.map(({ itemName, qty }) => ({ itemName, qty })),
+                ...fullyProduced.map(({ itemName }) => ({
+                  itemName,
+                  move_full: 1,
+                })),
+              ];
+              handleMoveOrders(
+                payload,
+                firstBoardFilterDate(),
+                targetUnit,
+                d
+              );
+            };
+            const afterPartialConfirm = () => {
+              if (!fullyProduced.length) {
+                runMove();
+                return;
+              }
+              const lines = fullyProduced
+                .map(
+                  (r) =>
+                    `• ${frappe.utils.escape_html(String(r.label))}: Produced <b>${kg3(r.producedQty)}</b> kg · Available <b>0</b> · Move whole order <b>${kg3(r.totalQty)}</b> kg`
+                )
+                .join("<br>");
+              frappe.confirm(
+                `Some selected orders are <b>fully produced</b> (Available = 0).<br><br>${lines}<br><br>Move the <b>entire order</b> to today?`,
+                runMove
+              );
+            };
+            confirmPartialProducedMove(leftover, afterPartialConfirm);
         }
     });
     
@@ -2323,6 +2435,25 @@ async function loadOrders(d) {
                     <div style="display: flex; flex-direction: column;">
                 `;
                 
+                const fullyProducedCount = filtered.filter((i) => {
+                  const t = Number(i.qty || 0);
+                  const p = Number(
+                    i.actual_production_weight_kgs ||
+                      i.total_achieved_weight_kgs ||
+                      i.produced_qty ||
+                      0
+                  );
+                  return Math.max(t - p, 0) <= 0;
+                }).length;
+                if (fullyProducedCount > 0) {
+                  html += `
+                  <div style="margin:0 0 10px; padding:8px 10px; border-radius:8px; background:#fffbeb; border:1px solid #fcd34d; color:#92400e; font-size:12px; line-height:1.4;">
+                    <b>${fullyProducedCount}</b> of ${filtered.length} filtered order(s) are fully produced (Available = 0).
+                    You can still select them — a confirmation will ask before moving the <b>whole order</b>.
+                    Leftover (Available &gt; 0) still moves available qty only.
+                  </div>`;
+                }
+
                 filtered.forEach(item => {
                     const isChecked = d.calc_selected_items && d.calc_selected_items.find(s => s.itemName === item.itemName) ? "checked" : "";
                     const prevQtyObj = d.calc_selected_items && d.calc_selected_items.find(s => s.itemName === item.itemName);
@@ -2330,14 +2461,21 @@ async function loadOrders(d) {
                   const achievedQty = Number(item.actual_production_weight_kgs || item.total_achieved_weight_kgs || 0);
                   const producedQty = Number(achievedQty || item.produced_qty || 0);
                   const availableQty = Math.max(totalQty - producedQty, 0);
-                  const prevQtyRaw = prevQtyObj ? Number(prevQtyObj.qty || 0) : availableQty;
-                  const prevQty = Math.min(Math.max(prevQtyRaw, 0), availableQty);
-                  const rowDisabled = availableQty <= 0;
+                  const isFullyProduced = availableQty <= 0;
+                  const prevQtyRaw = prevQtyObj
+                    ? Number(prevQtyObj.qty || 0)
+                    : isFullyProduced
+                      ? totalQty
+                      : availableQty;
+                  const prevQty = isFullyProduced
+                    ? totalQty
+                    : Math.min(Math.max(prevQtyRaw, 0), availableQty);
                     
+                    const rowLabel = `${item.color || 'No Color'} · ${item.partyCode || item.customer || '-'}`;
                     html += `
-                  <div class="pull-item-row" style="display: grid; grid-template-columns: 44px minmax(168px, 1.4fr) minmax(260px, 1fr) 110px 110px 110px 118px; gap: 10px; padding: 10px 12px; border-bottom: 1px solid #f1f5f9; align-items: center;">
+                  <div class="pull-item-row" style="display: grid; grid-template-columns: 44px minmax(168px, 1.4fr) minmax(260px, 1fr) 110px 110px 110px 118px; gap: 10px; padding: 10px 12px; border-bottom: 1px solid #f1f5f9; align-items: center;${isFullyProduced ? ' background:#fffbeb;' : ''}">
                         <div style="display:flex; align-items:center; justify-content:center;">
-                      <input type="checkbox" class="pull-item-cb" data-name="${item.itemName}" style="cursor:pointer; transform: scale(1.1);" ${isChecked} ${rowDisabled ? 'disabled' : ''} />
+                      <input type="checkbox" class="pull-item-cb" data-name="${item.itemName}" data-produced="${producedQty}" data-available="${availableQty}" data-total="${totalQty}" data-label="${frappe.utils.escape_html(rowLabel)}" style="cursor:pointer; transform: scale(1.1);" ${isChecked} />
                         </div>
                         <div><span style="font-size: 11px; font-weight: 700; color: #64748b; background: #f1f5f9; padding: 2px 6px; border-radius: 4px; white-space:normal; word-break: break-word; line-height:1.25;">${pullOrdersUnitLabel(item)}</span></div>
                         <div style="display: flex; flex-direction: column; gap: 2px;">
@@ -2348,12 +2486,13 @@ async function loadOrders(d) {
                                 </span>
                                  <span style="font-size: 10px; font-weight: 600; background: #e2e8f0; color: #475569; padding: 1px 6px; border-radius: 4px;">${item.quality || 'STD'}</span>
                                  <span style="font-size: 10px; font-weight: 600; background: #f3f4f6; color: #4b5563; padding: 1px 6px; border-radius: 4px;">${item.gsm ? item.gsm + ' GSM' : 'N/A'}</span>
+                                 ${isFullyProduced ? '<span style="font-size: 10px; font-weight: 700; background: #fef3c7; color: #b45309; padding: 1px 6px; border-radius: 4px;">FULLY PRODUCED</span>' : ''}
                             </div>
                         </div>
                           <div style="text-align: right;"><span style="display: block; font-size: 13px; font-weight: 700; color: #0f172a;">${totalQty < 1000 ? kg3(totalQty) + ' KG' : (totalQty/1000).toFixed(3) + ' T'}</span></div>
                           <div style="text-align: right;"><span style="display: block; font-size: 12px; font-weight: 700; color: #b45309;">${kg3(producedQty)}</span></div>
                           <div style="text-align: right;"><span style="display: block; font-size: 12px; font-weight: 700; color: #2563eb;">${kg3(availableQty)}</span></div>
-                            <div style="text-align: right;"><input type="number" class="pull-qty-input" data-name="${item.itemName}" data-max="${availableQty}" value="${kg3(prevQty)}" style="width: 92px; text-align: right; border: 1px solid #cbd5e1; border-radius: 6px; padding: 3px 6px; color: #2563eb; font-weight: 700;" ${rowDisabled ? 'disabled' : ''} /></div>
+                            <div style="text-align: right;"><input type="number" class="pull-qty-input" data-name="${item.itemName}" data-max="${isFullyProduced ? totalQty : availableQty}" value="${kg3(prevQty)}" style="width: 92px; text-align: right; border: 1px solid #cbd5e1; border-radius: 6px; padding: 3px 6px; color: #2563eb; font-weight: 700;" ${isFullyProduced ? 'disabled title="Fully produced — whole order will move"' : ''} /></div>
                     </div>
                     `;
                 });
@@ -2434,8 +2573,27 @@ function updateSelection(d) {
     const visibleSelected = [];
     d.$wrapper.find('.pull-item-cb:checked').each(function() {
         const name = $(this).data('name');
-        const qty = parseFloat(d.$wrapper.find(`.pull-qty-input[data-name="${name}"]`).val()) || 0;
-        visibleSelected.push({ itemName: name, qty: qty });
+        const availableQty = parseFloat($(this).attr('data-available')) || 0;
+        const producedQty = parseFloat($(this).attr('data-produced')) || 0;
+        const totalQty = parseFloat($(this).attr('data-total')) || 0;
+        const label = $(this).attr('data-label') || name;
+        let qty = parseFloat(d.$wrapper.find(`.pull-qty-input[data-name="${name}"]`).val()) || 0;
+        if (availableQty > 0) {
+          if (qty > availableQty) qty = availableQty;
+          if (qty <= 0) return;
+        } else {
+          qty = totalQty;
+          if (qty <= 0) return;
+        }
+        visibleSelected.push({
+          itemName: name,
+          qty,
+          availableQty,
+          producedQty,
+          totalQty,
+          moveFull: availableQty <= 0,
+          label,
+        });
     });
     
     // Retain hidden selections
@@ -3253,7 +3411,7 @@ async function openBulkMoveDialog() {
         fieldtype: "Date",
         default: viewScope.value === "daily" ? filterOrderDate.value : "",
         description:
-          "If left empty, each order keeps its current planned date.",
+          "If left empty, each order keeps its current planned date. Date change moves available qty only.",
       },
     ],
     primary_action_label: "Move",
@@ -3263,42 +3421,140 @@ async function openBulkMoveDialog() {
         return;
       }
 
-      d.get_primary_btn().prop("disabled", true).text("Moving...");
+      const targetUnit = values.target_unit || null;
+      const targetDate = values.target_date || null;
+      const isAggregateView =
+        viewScope.value === "monthly" || viewScope.value === "weekly";
 
-      try {
-        const targetUnit = values.target_unit || null;
-        const targetDate = values.target_date || null;
+      const moveRows = [];
+      for (const name of selectedItems.value) {
+        const item =
+          (rawData.value || []).find((r) => r.itemName === name) || {};
+        const { totalQty, producedQty, availableQty } =
+          getItemProducedAvailable(item);
+        const label = `${item.color || item.itemCode || name}${
+          item.partyCode || item.customer
+            ? " · " + (item.partyCode || item.customer)
+            : ""
+        }`;
+        const itemDate = item.plannedDate || item.orderDate || null;
+        const dateChanging =
+          !!targetDate &&
+          String(targetDate) !== String(itemDate || "");
+        const moveFull = dateChanging && availableQty <= 0;
 
-        const updates = selectedItems.value.map((name, idx) => {
-          const item = (rawData.value || []).find((r) => r.itemName === name) || {};
-          return {
-            name,
-            unit: targetUnit || item.unit || null,
-            // Use explicit target date if provided; otherwise keep each item's own planned date
-            date: targetDate || item.plannedDate || item.orderDate || null,
-            index: idx + 1,
-          };
+        moveRows.push({
+          itemName: name,
+          qty: dateChanging
+            ? moveFull
+              ? totalQty
+              : availableQty
+            : Number(item.qty || 0),
+          producedQty,
+          availableQty,
+          totalQty,
+          label,
+          unit: targetUnit || item.unit || null,
+          date: targetDate || itemDate,
+          dateChanging,
+          moveFull,
         });
-
-        await frappe.call({
-          method: "production_entry.production_planning.scheduler_api.update_items_bulk",
-          args: { items: updates },
-          freeze: true,
-        });
-
-        frappe.show_alert({
-          message: `Moved ${updates.length} orders.`,
-          indicator: "green",
-        });
-
-        selectedItems.value = [];
-        d.hide();
-        await fetchData();
-      } catch (e) {
-        console.error("Bulk move failed", e);
-        frappe.msgprint("Error moving selected orders.");
-        d.get_primary_btn().prop("disabled", false).text("Move");
       }
+
+      if (!moveRows.length) {
+        frappe.msgprint("No orders available to move.");
+        return;
+      }
+
+      const runMove = async () => {
+        d.get_primary_btn().prop("disabled", true).text("Moving...");
+        try {
+          const datePushRows = moveRows.filter((r) => r.dateChanging);
+          const unitOnlyRows = moveRows.filter((r) => !r.dateChanging);
+          let moved = 0;
+
+          if (datePushRows.length) {
+            // Group by target date (all share values.target_date when dateChanging)
+            const byDate = {};
+            for (const r of datePushRows) {
+              const key = String(r.date);
+              if (!byDate[key]) byDate[key] = [];
+              byDate[key].push(
+                r.moveFull
+                  ? { itemName: r.itemName, move_full: 1 }
+                  : { itemName: r.itemName, qty: r.qty }
+              );
+            }
+            for (const [dateKey, names] of Object.entries(byDate)) {
+              const r = await frappe.call({
+                method:
+                  "production_entry.production_planning.scheduler_api.move_orders_to_date",
+                args: {
+                  item_names: names,
+                  target_date: dateKey,
+                  target_unit: targetUnit,
+                  force_move: isAggregateView ? 1 : 0,
+                },
+                freeze: true,
+              });
+              moved += Number(r.message?.count || names.length);
+            }
+          }
+
+          if (unitOnlyRows.length) {
+            const updates = unitOnlyRows.map((r, idx) => ({
+              name: r.itemName,
+              unit: r.unit,
+              date: r.date,
+              index: idx + 1,
+            }));
+            const r = await frappe.call({
+              method:
+                "production_entry.production_planning.scheduler_api.update_items_bulk",
+              args: { items: updates },
+              freeze: true,
+            });
+            moved += Number(r.message?.count || updates.length);
+          }
+
+          frappe.show_alert({
+            message: `Moved ${moved} order(s).`,
+            indicator: "green",
+          });
+
+          selectedItems.value = [];
+          d.hide();
+          await fetchData();
+        } catch (e) {
+          console.error("Bulk move failed", e);
+          frappe.msgprint(
+            "Error moving selected orders: " + (e.message || "Unknown Error")
+          );
+          d.get_primary_btn().prop("disabled", false).text("Move");
+        }
+      };
+
+      const leftoverRows = moveRows.filter(
+        (r) => r.dateChanging && !r.moveFull
+      );
+      const fullRows = moveRows.filter((r) => r.dateChanging && r.moveFull);
+      const afterPartialConfirm = () => {
+        if (!fullRows.length) {
+          runMove();
+          return;
+        }
+        const lines = fullRows
+          .map(
+            (r) =>
+              `• ${frappe.utils.escape_html(String(r.label))}: Produced <b>${kg3(r.producedQty)}</b> kg · Available <b>0</b> · Move whole order <b>${kg3(r.totalQty)}</b> kg`
+          )
+          .join("<br>");
+        frappe.confirm(
+          `Some selected orders are <b>fully produced</b> (Available = 0).<br><br>${lines}<br><br>Move the <b>entire order</b> to the target date?`,
+          runMove
+        );
+      };
+      confirmPartialProducedMove(leftoverRows, afterPartialConfirm);
     },
   });
 

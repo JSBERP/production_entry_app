@@ -1,9 +1,10 @@
 /**
  * Trail Order dialog — used by GSM Production Entry and desk SPR Tools.
  * Always creates a new Shaft Production Run (never writes into an existing production SPR).
+ *
+ * Loaded as a classic desk script via hooks.app_include_js (not an ES module).
+ * spr_trial_smart_bom.js is included separately in hooks before this file — do not use import.
  */
-import "./spr_trial_smart_bom.js";
-
 frappe.provide("production_entry.spr_trial_order");
 
 function _trFlt(v) {
@@ -586,13 +587,27 @@ function showTrialOrderDialog(ctx, opts) {
 						});
 						activeTrialLineIdx = trialLines.length - 1;
 						renderTrialLinesTable();
-						fetchTrialBomForLine(trialLines[activeTrialLineIdx], () => {
+						const addedLine = trialLines[activeTrialLineIdx];
+						fetchTrialBomForLine(addedLine, () => {
 							renderTrialBomPreview();
 						});
 						frappe.show_alert({
-							message: __("Line added: {0}", [res.item_code]),
+							message: __("Line added: {0} — select Raw Materials", [res.item_code]),
 							indicator: "green",
 						});
+						// Always open manual RM picker (PP / Filler / Modifier / Antistatic / Dana)
+						if (
+							window.sprTrialFabricRecipe &&
+							typeof window.sprTrialFabricRecipe.openDialog === "function"
+						) {
+							window.sprTrialFabricRecipe.openDialog(ctx, addedLine, (payload) => {
+								cacheTrialBomPayload(addedLine.item_code, payload);
+								if (payload && payload.bom) {
+									addedLine.bom = payload.bom;
+								}
+								renderTrialBomPreview();
+							});
+						}
 					});
 			},
 		});

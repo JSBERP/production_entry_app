@@ -203,10 +203,14 @@
                         <th style="width: 110px;">MERGE ACTION</th>
                         <th style="width: 100px;">DESPATCH STATUS</th>
                         <th style="width: 110px;">MOVEMENT</th>
-                        <th class="pt-pp-sticky-cell" style="width: 90px; min-width: 90px; max-width: 90px; position: sticky; right: 200px; background: #fafafa; z-index: 31;">PRODUCTION PLAN</th>
-                        <th class="pt-spr-sticky-cell" style="width: 200px; min-width: 200px; max-width: 200px; position: sticky; right: 0; background: #fafafa; z-index: 31; line-height: 1.2;">
+                        <th class="pt-pp-sticky-cell" style="width: 90px; min-width: 90px; max-width: 90px; position: sticky; right: 330px; background: #fafafa; z-index: 31;">PRODUCTION PLAN</th>
+                        <th class="pt-spr-sticky-cell" style="width: 200px; min-width: 200px; max-width: 200px; position: sticky; right: 130px; background: #fafafa; z-index: 31; line-height: 1.2;">
                           SPR / WO
                           <div style="font-size: 9px; font-weight: 500; color: #64748b;">Status &amp; entry</div>
+                        </th>
+                        <th class="pt-submit-sticky-cell" style="width: 130px; min-width: 130px; max-width: 130px; position: sticky; right: 0; background: #fafafa; z-index: 31; line-height: 1.2;">
+                          SUBMIT ENTRY
+                          <div style="font-size: 9px; font-weight: 500; color: #64748b;">Field</div>
                         </th>
                     </tr>
                 </thead>
@@ -250,14 +254,19 @@
                               </div>
                             </td>
                           </tr>
-                          <tr v-else-if="row.type === 'item'" class="pt-draggable-row" :data-item-name="row.item.itemName">
+                          <tr
+                            v-else-if="row.type === 'item'"
+                            class="pt-draggable-row"
+                            :class="ptProgressRowClass(itemProgressStatus(row.item, unitGroup.unit))"
+                            :data-item-name="row.item.itemName"
+                          >
                             <td class="cell-center" style="cursor: grab; color: #94a3b8; font-size: 15px;" :title="tableReorderLocked ? 'Unlock reorder to drag' : 'Drag to reorder'">
                               <span class="pt-drag-handle">⠿</span>
                             </td>
-                            <td v-if="idx === 0" :rowspan="dateGroup.rows.length" class="cell-center font-bold">
+                            <td v-if="idx === 0" :rowspan="dateGroup.rows.length" class="cell-center font-bold pt-rowspan-neutral">
                               {{ formatDate(dateGroup.date) }}
                             </td>
-                            <td v-if="idx === 0" :rowspan="dateGroup.rows.length" class="cell-center">
+                            <td v-if="idx === 0" :rowspan="dateGroup.rows.length" class="cell-center pt-rowspan-neutral">
                               {{ getDayName(dateGroup.date) }}
                             </td>
                                     
@@ -271,7 +280,7 @@
                               {{ formatWidthValue(widthInValue(row.item), row.item.itemCode || row.item.item_code || "") }}
                             </td>
                             <td class="cell-right font-bold">{{ formatKg(row.item.qty) }}</td>
-                            <td v-if="idx === 0" :rowspan="dateGroup.rows.length" class="cell-right font-bold bg-blue-50">
+                            <td v-if="idx === 0" :rowspan="dateGroup.rows.length" class="cell-right font-bold bg-blue-50 pt-rowspan-neutral">
                               {{ formatKg(dateGroup.dailyTotal) }}
                             </td>
                             <td
@@ -309,7 +318,7 @@
                               <span v-else>—</span>
                             </td>
                             <td class="cell-right font-bold">{{ formatKg2(row.item.actual_production_weight_kgs) }}</td>
-                            <td v-if="idx === 0" :rowspan="dateGroup.rows.length" class="cell-right font-bold bg-yellow-50">
+                            <td v-if="idx === 0" :rowspan="dateGroup.rows.length" class="cell-right font-bold bg-yellow-50 pt-rowspan-neutral">
                               {{ formatKg2(dateGroup.dailyActualTotal) }}
                             </td>
                             <td class="cell-center">-</td>
@@ -320,13 +329,21 @@
                               </span>
                             </td>
                             <td class="cell-center" style="font-size:11px;">{{ formatMovementCell(row.item) }}</td>
-                            <td class="cell-center pt-pp-sticky-cell" style="position: sticky; right: 200px; background: white; z-index: 9; width: 90px; min-width: 90px;" :style="boardActionFrozenStyle(boardAccessContext, 'production_plan')">
+                            <td
+                              class="cell-center pt-pp-sticky-cell"
+                              style="position: sticky; right: 330px; z-index: 9; width: 90px; min-width: 90px;"
+                              :style="[ptStickyBgStyle(itemProgressStatus(row.item, unitGroup.unit)), boardActionFrozenStyle(boardAccessContext, 'production_plan')]"
+                            >
                               <button v-if="row.item.pp_id" @click="guardedOpenProductionPlan(row.item)" class="cc-pp-btn" :title="`View PP: ${row.item.pp_id || 'resolve from sheet'}`">
                                 📋 View
                               </button>
                               <span v-else class="pt-no-pp-hint">No PP created</span>
                             </td>
-                            <td class="cell-center pt-spr-sticky-cell" style="position: sticky; right: 0; background: white; z-index: 9; width: 200px; min-width: 200px;" :style="boardActionFrozenStyle(boardAccessContext, 'spr_wo')">
+                            <td
+                              class="cell-center pt-spr-sticky-cell"
+                              style="position: sticky; right: 130px; z-index: 9; width: 200px; min-width: 200px;"
+                              :style="[ptStickyBgStyle(itemProgressStatus(row.item, unitGroup.unit)), boardActionFrozenStyle(boardAccessContext, 'spr_wo')]"
+                            >
                               <div class="pt-stock-cell">
                                 <div v-if="row.item.pp_id" class="pt-pill-row">
                                   <span
@@ -379,16 +396,36 @@
                               <span v-else style="color:#999; font-size:10px; white-space: nowrap;">No PP</span>
                               </div>
                             </td>
+                            <td
+                              class="cell-center pt-submit-sticky-cell"
+                              style="position: sticky; right: 0; z-index: 9; width: 130px; min-width: 130px;"
+                              :style="[ptStickyBgStyle(itemProgressStatus(row.item, unitGroup.unit)), boardActionFrozenStyle(boardAccessContext, 'spr_wo')]"
+                            >
+                              <button
+                                v-if="canShowPartialSubmitEntry(row.item, unitGroup.unit)"
+                                type="button"
+                                class="cc-pp-btn pt-btn-entry pt-btn-submit-entry"
+                                :disabled="!!partialSubmitBusy[draftSprForRow(row.item) || row.item.spr_name]"
+                                :title="partialSubmitEntryTitle(row.item)"
+                                @click="guardedPartialSubmitEntry(row.item, unitGroup.unit)"
+                              >{{ partialSubmitBusy[draftSprForRow(row.item) || row.item.spr_name] ? "Submitting…" : "Submit Entry" }}</button>
+                              <span v-else class="pt-no-pp-hint">—</span>
+                            </td>
                           </tr>
 
-                          <tr v-else class="pt-merge-row pt-draggable-row" :data-merge-id="row.mergeId">
+                          <tr
+                            v-else
+                            class="pt-merge-row pt-draggable-row"
+                            :class="ptProgressRowClass(mergeProgressStatus(row, unitGroup.unit))"
+                            :data-merge-id="row.mergeId"
+                          >
                             <td class="cell-center" style="cursor: grab; color: #7c3aed; font-size: 15px;" :title="tableReorderLocked ? 'Unlock reorder to drag' : 'Drag merged row'">
                               <span class="pt-drag-handle">🔗</span>
                             </td>
-                            <td v-if="idx === 0" :rowspan="dateGroup.rows.length" class="cell-center font-bold">
+                            <td v-if="idx === 0" :rowspan="dateGroup.rows.length" class="cell-center font-bold pt-rowspan-neutral">
                               {{ formatDate(dateGroup.date) }}
                             </td>
-                            <td v-if="idx === 0" :rowspan="dateGroup.rows.length" class="cell-center">
+                            <td v-if="idx === 0" :rowspan="dateGroup.rows.length" class="cell-center pt-rowspan-neutral">
                               {{ getDayName(dateGroup.date) }}
                             </td>
                             <td class="cell-center font-bold">{{ row.partyCode }}</td>
@@ -416,7 +453,7 @@
                             <td class="cell-center">{{ row.gsm }}</td>
                             <td class="cell-center font-bold">{{ mergedWidthCsv(row.items || []) }}</td>
                             <td class="cell-right font-bold">{{ formatKg(row.totalTargetWeight) }}</td>
-                            <td v-if="idx === 0" :rowspan="dateGroup.rows.length" class="cell-right font-bold bg-blue-50">
+                            <td v-if="idx === 0" :rowspan="dateGroup.rows.length" class="cell-right font-bold bg-blue-50 pt-rowspan-neutral">
                               {{ formatKg(dateGroup.dailyTotal) }}
                             </td>
                             <td
@@ -446,7 +483,7 @@
                               <span v-else>—</span>
                             </td>
                             <td class="cell-right font-bold">{{ formatKg2(row.totalActualWeight) }}</td>
-                            <td v-if="idx === 0" :rowspan="dateGroup.rows.length" class="cell-right font-bold bg-yellow-50">
+                            <td v-if="idx === 0" :rowspan="dateGroup.rows.length" class="cell-right font-bold bg-yellow-50 pt-rowspan-neutral">
                               {{ formatKg2(dateGroup.dailyActualTotal) }}
                             </td>
                             <td class="cell-center">
@@ -466,13 +503,21 @@
                               </span>
                             </td>
                             <td class="cell-center" style="font-size:11px;">{{ formatMovementCell(row) }}</td>
-                            <td class="cell-center pt-pp-sticky-cell" style="position: sticky; right: 200px; background: white; z-index: 9; width: 90px; min-width: 90px;" :style="boardActionFrozenStyle(boardAccessContext, 'production_plan')">
+                            <td
+                              class="cell-center pt-pp-sticky-cell"
+                              style="position: sticky; right: 330px; z-index: 9; width: 90px; min-width: 90px;"
+                              :style="[ptStickyBgStyle(mergeProgressStatus(row, unitGroup.unit)), boardActionFrozenStyle(boardAccessContext, 'production_plan')]"
+                            >
                               <button v-if="row.pp_id" @click="guardedOpenMergedProductionPlan(row)" class="cc-pp-btn" :title="`View PP for merged row`">
                                 📋 View
                               </button>
                               <span v-else class="pt-no-pp-hint">No PP created</span>
                             </td>
-                            <td class="cell-center pt-spr-sticky-cell" style="position: sticky; right: 0; background: white; z-index: 9; width: 200px; min-width: 200px;" :style="boardActionFrozenStyle(boardAccessContext, 'spr_wo')">
+                            <td
+                              class="cell-center pt-spr-sticky-cell"
+                              style="position: sticky; right: 130px; z-index: 9; width: 200px; min-width: 200px;"
+                              :style="[ptStickyBgStyle(mergeProgressStatus(row, unitGroup.unit)), boardActionFrozenStyle(boardAccessContext, 'spr_wo')]"
+                            >
                               <div class="pt-stock-cell">
                                 <div v-if="row.pp_id" class="pt-pill-row">
                                   <span
@@ -520,6 +565,21 @@
                               <span v-else class="pt-no-pp-hint">No PP created</span>
                               </div>
                             </td>
+                            <td
+                              class="cell-center pt-submit-sticky-cell"
+                              style="position: sticky; right: 0; z-index: 9; width: 130px; min-width: 130px;"
+                              :style="[ptStickyBgStyle(mergeProgressStatus(row, unitGroup.unit)), boardActionFrozenStyle(boardAccessContext, 'spr_wo')]"
+                            >
+                              <button
+                                v-if="canShowPartialSubmitEntry(row, unitGroup.unit)"
+                                type="button"
+                                class="cc-pp-btn pt-btn-entry pt-btn-submit-entry"
+                                :disabled="!!partialSubmitBusy[draftSprForRow(row) || row.spr_name]"
+                                :title="partialSubmitEntryTitle(row)"
+                                @click="guardedPartialSubmitEntry(row, unitGroup.unit)"
+                              >{{ partialSubmitBusy[draftSprForRow(row) || row.spr_name] ? "Submitting…" : "Submit Entry" }}</button>
+                              <span v-else class="pt-no-pp-hint">—</span>
+                            </td>
                           </tr>
                         </template>
                       </template>
@@ -539,6 +599,61 @@
             </table>
             </div>
         </div>
+    </div>
+  </div>
+
+  <!-- Tolerance approval — same flow as GSM, from Production Table Submit Entry -->
+  <div v-if="showPtToleranceDialog" class="pt-tol-overlay" @click.self="closePtToleranceDialog">
+    <div class="pt-tol-dialog" role="dialog" aria-modal="true">
+      <h3>Tolerance approval required</h3>
+      <p class="pt-tol-muted">
+        Enter reason and approve, then submit from here (no need to open GSM).
+      </p>
+      <div v-for="order in ptToleranceOrders" :key="order.spr_name" class="pt-tol-card">
+        <div class="pt-tol-card-head">
+          <strong>{{ order.order_code || "—" }}</strong>
+          <span>{{ order.spr_name }}</span>
+        </div>
+        <table class="pt-tol-table">
+          <thead>
+            <tr>
+              <th>Job</th>
+              <th>Roll</th>
+              <th>Planned (Kg)</th>
+              <th>Net/Gross (Kg)</th>
+              <th>Variance</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="(v, vi) in order.violations || []" :key="vi">
+              <td>{{ v.job }}</td>
+              <td>{{ v.roll_no }}</td>
+              <td>{{ formatKg2(v.planned) }}</td>
+              <td>{{ formatKg2(v.actual) }}</td>
+              <td>{{ v.dev_pct }}%</td>
+            </tr>
+          </tbody>
+        </table>
+        <label class="pt-tol-reason">
+          Reason for override
+          <textarea v-model="ptToleranceForm[order.spr_name].reason" rows="2"></textarea>
+        </label>
+        <label class="pt-tol-check">
+          <input v-model="ptToleranceForm[order.spr_name].approved" type="checkbox" />
+          I approve this deviation
+        </label>
+      </div>
+      <div class="pt-tol-actions">
+        <button type="button" class="cc-clear-btn" @click="closePtToleranceDialog">Cancel</button>
+        <button
+          type="button"
+          class="cc-pp-btn pt-btn-entry pt-btn-submit-entry"
+          :disabled="!ptToleranceFormComplete || ptToleranceBusy"
+          @click="submitPtWithTolerance"
+        >
+          {{ ptToleranceBusy ? "Submitting…" : "Submit with approval" }}
+        </button>
+      </div>
     </div>
   </div>
 </template>
@@ -567,7 +682,7 @@ import {
   computeMtdTargetFromProductionTable,
   computeMtdTargetKgByUnit,
   filterProductionTableReminderRows,
-  UNIT_MAINTENANCE_THRESHOLDS,
+  MAINTENANCE_TYPE_OPTIONS,
 } from "./maintenance_reminder_utils.js";
 import {
   applyBoardAccessDateScope,
@@ -623,6 +738,17 @@ function rowsForMtdTargetCalculation() {
 
 async function ensureMtdMonthRowsLoaded() {
   if (viewScope.value === "monthly") {
+    mtdMonthRows.value = [];
+    return;
+  }
+  // Restricted PBA date windows cannot load a full calendar month — skip to avoid
+  // a global "Not permitted" dialog from get_color_chart_data.
+  const accessCtx = boardAccessContext.value || {};
+  if (
+    accessCtx.loaded &&
+    !accessCtx.unlimited &&
+    (accessCtx.view_scope_locked || accessCtx.min_date || accessCtx.max_date)
+  ) {
     mtdMonthRows.value = [];
     return;
   }
@@ -721,7 +847,10 @@ function unitMtdLabel(unit) {
   const norm = normalizeUnit(unit);
   const stats = unitMtdStats.value[norm];
   if (!stats) return "";
-  return buildMtdHeaderLabel({ unit: norm, tons: stats.tons }, UNIT_MAINTENANCE_THRESHOLDS);
+  return buildMtdHeaderLabel(
+    { unit: norm, tons: stats.tons, cycle: stats.cycle },
+    null
+  );
 }
 
 async function loadUnitMtdStats() {
@@ -793,13 +922,21 @@ async function checkMaintenanceReminders() {
       },
     });
     const msg = res.message || {};
+    // Keep cycle rows on unit stats for MTD header hints.
+    Object.keys(msg.units || {}).forEach((u) => {
+      if (!unitMtdStats.value[u]) unitMtdStats.value[u] = { kg: 0, tons: 0 };
+      unitMtdStats.value[u] = {
+        ...unitMtdStats.value[u],
+        ...(msg.units[u] || {}),
+      };
+    });
     maintenanceReminderQueue.value = (msg.reminders || []).slice();
     if (!maintenanceReminderQueue.value.length) {
       maintenanceReminderQueue.value = buildMaintenanceReminders(
-        unitStats,
+        { ...unitStats, ...unitMtdStats.value },
         month,
         maintenanceRecords.value,
-        UNIT_MAINTENANCE_THRESHOLDS,
+        null,
         normalizeUnit
       );
     }
@@ -810,7 +947,7 @@ async function checkMaintenanceReminders() {
       unitStats,
       month,
       maintenanceRecords.value,
-      UNIT_MAINTENANCE_THRESHOLDS,
+      null,
       normalizeUnit
     );
     showNextMaintenanceReminder();
@@ -903,7 +1040,7 @@ function openEditMaintenanceDialog(maint) {
         fieldtype: "Select",
         fieldname: "maint_type",
         label: "Maintenance Type",
-        options: "Mesh Change\nDie Change\nBreakdown - Partial\nBreakdown - Full\nEB Shutdown\nMachine Off",
+        options: MAINTENANCE_TYPE_OPTIONS,
         reqd: 1,
         default: maint.type,
       },
@@ -1281,7 +1418,7 @@ async function openMaintenanceDialog() {
 				fieldtype: "Select",
 				fieldname: "maint_type",
 				label: "Maintenance Type",
-        options: "Mesh Change\nDie Change\nBreakdown - Partial\nBreakdown - Full\nEB Shutdown\nMachine Off",
+        options: MAINTENANCE_TYPE_OPTIONS,
 				reqd: 1,
         default: prefill && prefill.maint_type ? prefill.maint_type : undefined,
 			},
@@ -1691,15 +1828,15 @@ function shiftColExtra(unit, dates) {
 }
 
 function tableColCount(unit, dates) {
-  return 19 - customerColHidden.value + shiftColExtra(unit, dates);
+  return 20 - customerColHidden.value + shiftColExtra(unit, dates);
 }
 
 function emptyDayColspanFor(unit, dates) {
-  return 15 - customerColHidden.value + shiftColExtra(unit, dates);
+  return 16 - customerColHidden.value + shiftColExtra(unit, dates);
 }
 
 function emptyUnitColspanFor(unit, dates) {
-  return 18 - customerColHidden.value + shiftColExtra(unit, dates);
+  return 19 - customerColHidden.value + shiftColExtra(unit, dates);
 }
 
 function mergeShiftRuns(items) {
@@ -2373,7 +2510,15 @@ const tableData = computed(() => {
               const sprItem = spr_name
                 ? mergeItems.find((it) => parseSprIds(it.spr_name).length > 0) || mergeItems[0]
                 : null;
-              const spr_docstatus = sprItem != null ? sprItem.spr_docstatus : null;
+              const draft_spr_name =
+                mergeItems.map((it) => String(it.draft_spr_name || "").trim()).find(Boolean) || "";
+              const spr_docstatus = mergeItems.some(
+                (it) => it.spr_docstatus === 0 || it.spr_docstatus === "0" || String(it.draft_spr_name || "").trim()
+              )
+                ? 0
+                : sprItem != null
+                  ? sprItem.spr_docstatus
+                  : null;
               const mergeAnyWoOpen = mergeItems.some((it) => it.wo_open);
               const mergeAllWoTerminal = mergeItems.length > 0 && mergeItems.every((it) => it.wo_terminal);
               const gapKg = Math.max(totalTargetWeight - totalActualWeight, 0);
@@ -2408,6 +2553,7 @@ const tableData = computed(() => {
                 pp_id: first.pp_id || "",
                 pp_docstatus: first.pp_docstatus,
                 spr_name,
+                draft_spr_name,
                 spr_docstatus,
                 mergeAnyWoOpen,
                 mergeAllWoTerminal,
@@ -2462,14 +2608,14 @@ function formatWidth(value) {
 
 /** Status pills: SPR docstate (draft vs submitted). */
 function sprPillLabel(item) {
-  if (!item?.spr_name) return "";
-  if (item.spr_docstatus === 0 || item.spr_docstatus === "0") return "Draft";
+  if (!item?.spr_name && !draftSprForRow(item)) return "";
+  if (draftSprForRow(item) || item.spr_docstatus === 0 || item.spr_docstatus === "0") return "Draft";
   if (Number(item.spr_docstatus) === 1) return "Submitted";
   return "SPR";
 }
 function sprPillClass(item) {
-  if (!item?.spr_name) return "pt-pill-muted";
-  if (item.spr_docstatus === 0 || item.spr_docstatus === "0") return "pt-pill-draft";
+  if (!item?.spr_name && !draftSprForRow(item)) return "pt-pill-muted";
+  if (draftSprForRow(item) || item.spr_docstatus === 0 || item.spr_docstatus === "0") return "pt-pill-draft";
   if (Number(item.spr_docstatus) === 1) return "pt-pill-submitted";
   return "pt-pill-muted";
 }
@@ -2538,6 +2684,95 @@ function woPillTitleMerge(row) {
   if (row.mergeAllWoTerminal) return "All merged lines: work orders are closed or terminal.";
   if (row.mergeAnyWoOpen) return "At least one merged line still has an open work order.";
   return "Aggregated WO state for this merge.";
+}
+
+/** Open GSM shift live entry map: unit → { live_order_codes, session_order_codes }. */
+const gsmLiveByUnit = ref({});
+
+async function refreshGsmLiveEntryMap() {
+  try {
+    const res = await frappe.call({
+      method: "production_entry.production_planning.unified_production_entry_api.get_gsm_live_entry_by_unit",
+      args: {},
+    });
+    gsmLiveByUnit.value = (res.message && res.message.by_unit) || {};
+  } catch (e) {
+    gsmLiveByUnit.value = {};
+  }
+}
+
+function _normOrderCode(v) {
+  return String(v || "")
+    .trim()
+    .toUpperCase();
+}
+
+function _unitLiveInfo(unit) {
+  const key = String(unit || "").trim();
+  return gsmLiveByUnit.value[key] || gsmLiveByUnit.value[String(unit || "")] || null;
+}
+
+function _normPpId(v) {
+  return String(v || "").trim();
+}
+
+/** Yellow only for the live PP row — never paint every line of the same order code. */
+function _rowLiveStatus(unit, { ppId = "", orderCode = "", actualKg = 0, targetKg = 0, woDone = false } = {}) {
+  const info = _unitLiveInfo(unit);
+  const livePps = new Set((info?.live_pp_ids || []).map(_normPpId).filter(Boolean));
+  const sessionPps = new Set((info?.session_pp_ids || []).map(_normPpId).filter(Boolean));
+  const pp = _normPpId(ppId);
+  if (pp && livePps.has(pp)) return "running";
+  if (woDone || (targetKg > 0 && actualKg + 0.5 >= targetKg)) return "completed";
+  // Other locked-session PPs (already entered this shift) → green
+  if (pp && sessionPps.has(pp)) return "completed";
+  if (actualKg > 0.5) return "completed";
+  // Same order code without this PP must stay pending/orange (e.g. future Bright Red plan)
+  void orderCode;
+  return "pending";
+}
+
+/** Progress band: yellow ONLY for the live GSM Production Plan row on that unit. */
+function itemProgressStatus(item, unit) {
+  if (!item) return "pending";
+  const t = parseFloat(item.qty) || 0;
+  const a = parseFloat(item.actual_production_weight_kgs ?? item.total_achieved_weight_kgs) || 0;
+  const woDone = String(item.wo_status || item.wo_pill || "").toUpperCase().includes("DONE");
+  return _rowLiveStatus(unit || item.unit, {
+    ppId: item.pp_id || item.ppId || "",
+    orderCode: item.partyCode || item.party_code || item.order_code,
+    actualKg: a,
+    targetKg: t,
+    woDone,
+  });
+}
+
+function mergeProgressStatus(row, unit) {
+  if (!row) return "pending";
+  const t = parseFloat(row.totalTargetWeight) || 0;
+  const a = parseFloat(row.totalActualWeight) || 0;
+  const woDone = !!(row.mergeAllWoTerminal || String(row.wo_status || "").toUpperCase().includes("DONE"));
+  return _rowLiveStatus(unit || row.unit, {
+    ppId: row.pp_id || row.ppId || "",
+    orderCode: row.partyCode || row.party_code || row.order_code,
+    actualKg: a,
+    targetKg: t,
+    woDone,
+  });
+}
+
+function ptProgressRowClass(status) {
+  return {
+    "pt-row-completed": status === "completed",
+    "pt-row-running": status === "running",
+    "pt-row-pending": status === "pending",
+  };
+}
+
+function ptStickyBgStyle(status) {
+  if (status === "completed") return { background: "#dcfce7" };
+  if (status === "running") return { background: "#fef9c3" };
+  return { background: "#ffedd5" };
 }
 
 /** One-line kg hint under pills (target vs actual on this row). */
@@ -2986,21 +3221,229 @@ async function openProductionPlanView(planningSheetName, salesOrderItem = null, 
   }
 }
 
+const partialSubmitBusy = ref({});
+const showPtToleranceDialog = ref(false);
+const ptToleranceOrders = ref([]);
+const ptToleranceForm = ref({});
+const ptToleranceBusy = ref(false);
+const ptToleranceContext = ref({ rowOrItem: null, unit: "", sprName: "" });
+
+const ptToleranceFormComplete = computed(() => {
+  const orders = ptToleranceOrders.value || [];
+  if (!orders.length) return false;
+  return orders.every((o) => {
+    const f = ptToleranceForm.value[o.spr_name] || {};
+    return !!(f.approved && String(f.reason || "").trim());
+  });
+});
+
+function isGsmPartialSubmitUnit(unit) {
+  const u = normalizeUnit(unit);
+  return u === "Unit 1" || u === "Unit 2" || u === "Unit 3" || u === "Unit 4";
+}
+
+function closePtToleranceDialog() {
+  if (ptToleranceBusy.value) return;
+  showPtToleranceDialog.value = false;
+  ptToleranceOrders.value = [];
+  ptToleranceForm.value = {};
+  ptToleranceContext.value = { rowOrItem: null, unit: "", sprName: "" };
+}
+
+function openPtToleranceDialog(orders, rowOrItem, unit, sprName) {
+  ptToleranceOrders.value = orders || [];
+  const form = {};
+  for (const o of ptToleranceOrders.value) {
+    form[o.spr_name] = { reason: "", approved: false };
+  }
+  ptToleranceForm.value = form;
+  ptToleranceContext.value = { rowOrItem, unit, sprName };
+  showPtToleranceDialog.value = true;
+}
+
+async function submitPtWithTolerance() {
+  if (!ptToleranceFormComplete.value) {
+    frappe.msgprint(__("Enter reason and approve before submit."));
+    return;
+  }
+  const ctx = ptToleranceContext.value || {};
+  const sprName = String(ctx.sprName || "").trim();
+  const rowOrItem = ctx.rowOrItem;
+  if (!sprName || !rowOrItem) return;
+  const overrides = (ptToleranceOrders.value || []).map((o) => ({
+    spr_name: o.spr_name,
+    reason: (ptToleranceForm.value[o.spr_name]?.reason || "").trim(),
+    approved: ptToleranceForm.value[o.spr_name]?.approved ? 1 : 0,
+  }));
+  ptToleranceBusy.value = true;
+  try {
+    await submitPartialSprFromTable(rowOrItem, ctx.unit, overrides);
+    showPtToleranceDialog.value = false;
+    ptToleranceOrders.value = [];
+    ptToleranceForm.value = {};
+    ptToleranceContext.value = { rowOrItem: null, unit: "", sprName: "" };
+  } finally {
+    ptToleranceBusy.value = false;
+  }
+}
+
+/** Prefer explicit draft_spr_name, else draft id from spr_name CSV when docstatus is draft. */
+function draftSprForRow(rowOrItem) {
+  const explicit = String(rowOrItem?.draft_spr_name || "").trim();
+  if (explicit) return explicit;
+  if (!(rowOrItem?.spr_docstatus === 0 || rowOrItem?.spr_docstatus === "0")) {
+    return "";
+  }
+  const ids = parseSprIds(rowOrItem?.spr_name);
+  return ids[ids.length - 1] || String(rowOrItem?.spr_name || "").trim();
+}
+
+/** After chart load: attach latest draft SPR per PP so Submit Entry shows after New SPR. */
+async function enrichDraftSprOnRows(rows) {
+  const list = rows || [];
+  const pps = [
+    ...new Set(list.map((r) => String(r?.pp_id || "").trim()).filter(Boolean)),
+  ];
+  if (!pps.length) return;
+  try {
+    const res = await frappe.call({
+      method:
+        "production_entry.production_planning.unified_production_entry_api.get_draft_spr_map_for_pps",
+      args: { pp_ids: JSON.stringify(pps) },
+    });
+    const map = res.message || {};
+    list.forEach((row) => {
+      const pp = String(row?.pp_id || "").trim();
+      const draft = String(map[pp] || "").trim();
+      if (!draft) return;
+      row.draft_spr_name = draft;
+      row.spr_name = mergeSprCsv(row.spr_name, draft);
+      row.spr_docstatus = 0;
+    });
+  } catch (e) {
+    console.warn("enrichDraftSprOnRows", e);
+  }
+}
+
+/** Draft SPR on Unit 1–4 → show Submit Entry (submits that SPR alone). */
+function canShowPartialSubmitEntry(rowOrItem, unit) {
+  const u = unit || rowOrItem?.unit || rowOrItem?.spr_unit;
+  if (!isGsmPartialSubmitUnit(u)) return false;
+  if (draftSprForRow(rowOrItem)) return true;
+  if (!rowOrItem?.spr_name) return false;
+  return rowOrItem.spr_docstatus === 0 || rowOrItem.spr_docstatus === "0";
+}
+
+function partialSubmitEntryTitle(rowOrItem) {
+  const name = draftSprForRow(rowOrItem) || rowOrItem?.spr_name || "";
+  return `Submit only ${name}. Other open SPRs on this unit stay draft. Rolls must already be Save Row'd in GSM.`;
+}
+
+function guardedPartialSubmitEntry(rowOrItem, unit) {
+  if (freezeSprWo.value) {
+    frappe.msgprint(__("SPR / WO column is frozen for your access."));
+    return;
+  }
+  submitPartialSprFromTable(rowOrItem, unit);
+}
+
+async function submitPartialSprFromTable(rowOrItem, unit, toleranceOverrides = null) {
+  if (!canShowPartialSubmitEntry(rowOrItem, unit)) return;
+  let sprName = draftSprForRow(rowOrItem);
+  if (!sprName) {
+    sprName = await resolveSprNavigationTarget(rowOrItem.spr_name, 0);
+  }
+  if (!sprName) {
+    sprName = String(rowOrItem.spr_name || "").trim();
+  }
+  if (!sprName) return;
+  if (partialSubmitBusy.value[sprName]) return;
+
+  partialSubmitBusy.value = { ...partialSubmitBusy.value, [sprName]: true };
+  try {
+    const args = { spr_name: sprName };
+    if (toleranceOverrides && toleranceOverrides.length) {
+      args.tolerance_overrides = JSON.stringify(toleranceOverrides);
+    }
+    const res = await frappe.call({
+      method: "production_entry.production_planning.unified_production_entry_api.submit_single_shaft_production_run",
+      args,
+      freeze: true,
+      freeze_message: __("Submitting {0}…", [sprName]),
+    });
+    const msg = res.message || {};
+    if (msg.status === "tolerance_required") {
+      openPtToleranceDialog(msg.orders || [], rowOrItem, unit, sprName);
+      return;
+    }
+    if (msg.status === "no_rolls") {
+      frappe.msgprint({
+        title: __("Save rolls first"),
+        message: msg.message || __("Save rolls in GSM Production Entry first (Save Row), then submit."),
+        indicator: "orange",
+      });
+      return;
+    }
+    if (msg.status === "already_submitted") {
+      frappe.msgprint(msg.message || __("SPR is already submitted — not overwritten."));
+      rowOrItem.spr_docstatus = 1;
+      rowOrItem.draft_spr_name = "";
+      syncSprDocstatusLocal(sprName, 1);
+      return;
+    }
+    if (msg.status === "ok" && (msg.submitted || []).length) {
+      frappe.show_alert({
+        message: __("Submitted {0}", [sprName]),
+        indicator: "green",
+      }, 5);
+      rowOrItem.spr_docstatus = 1;
+      rowOrItem.draft_spr_name = "";
+      syncSprDocstatusLocal(sprName, 1);
+      await fetchData();
+      return;
+    }
+    const err =
+      (msg.failed || []).map((f) => f.error).filter(Boolean).join("<br>") ||
+      msg.message ||
+      __("Submit failed");
+    frappe.msgprint({ title: __("Submit failed"), message: err, indicator: "red" });
+  } catch (e) {
+    console.error(e);
+    frappe.msgprint(e?.message || __("Submit failed"));
+  } finally {
+    const next = { ...partialSubmitBusy.value };
+    delete next[sprName];
+    partialSubmitBusy.value = next;
+  }
+}
+
+function syncSprDocstatusLocal(sprName, docstatus) {
+  const sid = String(sprName || "").trim();
+  if (!sid) return;
+  (rawData.value || []).forEach((row) => {
+    if (String(row.spr_name || "").trim() === sid) {
+      row.spr_docstatus = docstatus;
+    }
+  });
+}
+
 function canShowStockEntry(item) {
   if (!item || !item.pp_id) return false;
   if (Number(item.pp_docstatus) !== 1) return false;
 
-  const isDraftSpr = !!item.spr_name && (item.spr_docstatus === 0 || item.spr_docstatus === "0");
+  const isDraftSpr = !!draftSprForRow(item) || (!!item.spr_name && (item.spr_docstatus === 0 || item.spr_docstatus === "0"));
   if (isDraftSpr) return true;
 
-  if (item.wo_terminal) return false;
-
   const remainingKg = itemRemainingKg(item);
-  return remainingKg > 0.5;
+  // After a partial SPR submit the WO can look terminal even when plan qty remains —
+  // still offer New SPR so the next shift/run can be created from Production Table.
+  if (remainingKg > 0.5) return true;
+  return false;
 }
 
 function shouldShowItemViewSpr(item) {
-  if (!item?.spr_name) return false;
+  if (!item?.spr_name && !draftSprForRow(item)) return false;
+  if (draftSprForRow(item)) return false;
   const isDraft = item.spr_docstatus === 0 || item.spr_docstatus === "0";
   return !isDraft;
 }
@@ -3008,12 +3451,12 @@ function shouldShowItemViewSpr(item) {
 function canShowMergedStockEntry(row) {
   if (!row || row.type !== "merge") return false;
   if (Number(row.pp_docstatus) !== 1) return false;
-  if (row.mergeAllWoTerminal) return false;
 
   const isDraftSpr = !!row.spr_name && (row.spr_docstatus === 0 || row.spr_docstatus === "0");
   if (isDraftSpr) return true;
 
   const remainingKg = mergedRemainingKg(row);
+  // Same as single-line: keep New SPR when merge target/pending remains after a partial submit.
   return remainingKg > 0.5;
 }
 
@@ -3057,6 +3500,9 @@ function getStockEntryTitle(item) {
   if (isDraftSpr) {
     return `Open draft SPR — add rolls, Submit when finished. Pending: ${formatKg2(pending)} kg.`;
   }
+  if (item.wo_terminal) {
+    return `Create another Shaft Production Run for remaining plan qty (${formatKg2(pending)} kg). Work Order may be reopened if it was closed after a partial submit.`;
+  }
   return `Start another Shaft Production Run for remaining production (e.g. next shift). Pending: ${formatKg2(pending)} kg.`;
 }
 
@@ -3081,6 +3527,8 @@ function syncSprNameForSamePP(ppId, sprId, sourceItemName = "") {
       (!sourceItemName || String(row.itemName || "") === String(sourceItemName || ""))
     ) {
       row.spr_name = mergeSprCsv(row.spr_name, sid);
+      row.draft_spr_name = sid;
+      row.spr_docstatus = 0;
     }
   });
 }
@@ -3195,6 +3643,8 @@ async function createItemStockEntry(item) {
         if (res.message && res.message.status === "ok") {
           const sprId = res.message.spr_id;
           item.spr_name = mergeSprCsv(item.spr_name, sprId);
+          item.draft_spr_name = sprId;
+          item.spr_docstatus = 0;
           syncSprNameForSamePP(item.pp_id, sprId, item.itemName);
           const reused = !!res.message.reused;
           
@@ -3347,6 +3797,8 @@ async function createSingleMergedSPR(ppId, mergedItems, mergedRow) {
               if (res.message && res.message.status === "ok") {
                 const sprId = res.message.spr_id;
                 mergedRow.spr_name = mergeSprCsv(mergedRow.spr_name, sprId);
+                mergedRow.draft_spr_name = sprId;
+                mergedRow.spr_docstatus = 0;
                 const reused = !!res.message.reused;
 
                 showLinkedWorkOrdersPopup(ppId);
@@ -3615,6 +4067,7 @@ async function fetchData() {
           rawData.value = [];
           return resolve();
         }
+        await refreshGsmLiveEntryMap();
         let args = tableBoardArgs({ party_code: filterPartyCode.value });
         
         if (viewScope.value === 'monthly') {
@@ -3689,6 +4142,8 @@ async function fetchData() {
         d.actual_production_weight_kgs ?? d.total_achieved_weight_kgs ?? 0
       ) || 0,
     }));
+    // Belt-and-suspenders: if chart row still points at a submitted SPR, attach any open draft.
+    await enrichDraftSprOnRows(rawData.value);
 
     // After loading raw data, fetch the exact sequence for the range 
     // to match the Production Board's exact queuing flow for each day.
@@ -4020,8 +4475,33 @@ onBeforeUnmount(() => {
 .pt-sortable-body .pt-draggable-row {
   transition: background-color 0.2s;
 }
-.pt-sortable-body .pt-draggable-row:hover {
-  background-color: #f8fafc;
+/* Paint cells (not the whole tr) so rowspan Date/Day/Totals stay neutral. */
+.pt-sortable-body .pt-draggable-row.pt-row-pending > td:not(.pt-rowspan-neutral) {
+  background-color: #ffedd5;
+}
+.pt-sortable-body .pt-draggable-row.pt-row-running > td:not(.pt-rowspan-neutral) {
+  background-color: #fef9c3;
+}
+.pt-sortable-body .pt-draggable-row.pt-row-completed > td:not(.pt-rowspan-neutral) {
+  background-color: #dcfce7;
+}
+.pt-sortable-body .pt-draggable-row.pt-row-pending:hover > td:not(.pt-rowspan-neutral) {
+  background-color: #fed7aa;
+}
+.pt-sortable-body .pt-draggable-row.pt-row-running:hover > td:not(.pt-rowspan-neutral) {
+  background-color: #fef08a;
+}
+.pt-sortable-body .pt-draggable-row.pt-row-completed:hover > td:not(.pt-rowspan-neutral) {
+  background-color: #bbf7d0;
+}
+.pt-sortable-body td.pt-rowspan-neutral {
+  background-color: #ffffff !important;
+}
+.pt-sortable-body td.pt-rowspan-neutral.bg-blue-50 {
+  background-color: #eff6ff !important;
+}
+.pt-sortable-body td.pt-rowspan-neutral.bg-yellow-50 {
+  background-color: #fefce8 !important;
 }
 .pt-drag-handle {
   display: inline-block;
@@ -4037,17 +4517,24 @@ onBeforeUnmount(() => {
 .font-bold { font-weight: 700; }
 .bg-yellow-50 { background-color: #fefce8; }
 td.pt-pp-sticky-cell,
-td.pt-spr-sticky-cell {
+td.pt-spr-sticky-cell,
+td.pt-submit-sticky-cell {
   vertical-align: top;
   padding-top: 6px !important;
   padding-bottom: 6px !important;
 }
 .pt-pp-sticky-cell,
-.pt-spr-sticky-cell {
+.pt-spr-sticky-cell,
+.pt-submit-sticky-cell {
   box-sizing: border-box;
   overflow: hidden;
 }
-/* Fixed widths so the right-pinned offsets (right: 0 / right: 200px) always line up */
+/* Fixed widths so right-pinned offsets (0 / 130 / 330) always line up */
+.pt-submit-sticky-cell {
+  width: 130px !important;
+  min-width: 130px !important;
+  max-width: 130px !important;
+}
 .pt-spr-sticky-cell {
   width: 200px !important;
   min-width: 200px !important;
@@ -4057,6 +4544,11 @@ td.pt-pp-sticky-cell {
   width: 90px !important;
   min-width: 90px !important;
   max-width: 90px !important;
+}
+.pt-btn-submit-entry {
+  background: #0369a1 !important;
+  color: #fff !important;
+  max-width: 118px !important;
 }
 
 .status-badge {
@@ -4387,5 +4879,90 @@ td.pt-pp-sticky-cell {
 .pt-shift-run-kg {
   font-weight: 700;
   color: #0f172a;
+}
+
+.pt-tol-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.45);
+  z-index: 2100;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  box-sizing: border-box;
+}
+.pt-tol-dialog {
+  background: #fff;
+  border-radius: 12px;
+  max-width: 720px;
+  width: 100%;
+  max-height: 90vh;
+  overflow: auto;
+  padding: 20px;
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.2);
+}
+.pt-tol-dialog h3 {
+  margin: 0 0 8px;
+}
+.pt-tol-muted {
+  color: #64748b;
+  font-size: 13px;
+  margin: 0 0 14px;
+}
+.pt-tol-card {
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  padding: 12px;
+  margin-bottom: 12px;
+}
+.pt-tol-card-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+  font-size: 13px;
+}
+.pt-tol-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  margin-bottom: 10px;
+}
+.pt-tol-table th,
+.pt-tol-table td {
+  border: 1px solid #e2e8f0;
+  padding: 6px 8px;
+  text-align: left;
+}
+.pt-tol-reason {
+  display: block;
+  font-size: 12px;
+  font-weight: 600;
+  color: #475569;
+  margin-bottom: 8px;
+}
+.pt-tol-reason textarea {
+  display: block;
+  width: 100%;
+  margin-top: 4px;
+  box-sizing: border-box;
+  padding: 8px;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  font-weight: 400;
+}
+.pt-tol-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.pt-tol-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 12px;
 }
 </style>

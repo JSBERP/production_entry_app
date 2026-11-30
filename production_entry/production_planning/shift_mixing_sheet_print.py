@@ -206,7 +206,7 @@ def _build_printing_set_rows(set_obj: dict) -> list[dict]:
 	materials = set_obj.get("materials") or {}
 	item_names = set_obj.get("item_names") or {}
 	rows_in = set_obj.get("rows") or []
-	ink_label = item_names.get("Ink") or materials.get("Ink") or "BOPP Ink"
+	ink_label = item_names.get("Ink") or materials.get("Ink") or "Ink"
 
 	out = []
 	for row in rows_in:

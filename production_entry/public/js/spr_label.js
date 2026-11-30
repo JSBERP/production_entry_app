@@ -162,10 +162,102 @@ production_entry.spr_label.print_roll = async function (sprName, rowName, option
 		frappe.msgprint(__("Roll row not found on SPR."));
 		return;
 	}
+	// Ensure design fields are visible to label COLOR override (BOPP lamination).
+	const optCode = String((options && (options.design_code || options.custom_design_code)) || "").trim();
+	const optName = String((options && (options.design_name || options.custom_design_name)) || "").trim();
+	if (optCode) {
+		itemRow.custom_design_code = optCode;
+		itemRow.design_code = optCode;
+	} else if (!String(itemRow.custom_design_code || itemRow.design_code || "").trim()) {
+		itemRow.custom_design_code = String(doc.custom_design_code || "").trim();
+		itemRow.design_code = itemRow.custom_design_code;
+	}
+	if (optName) {
+		itemRow.custom_design_name = optName;
+		itemRow.design_name = optName;
+	} else if (!String(itemRow.custom_design_name || itemRow.design_name || "").trim()) {
+		itemRow.custom_design_name = String(doc.custom_design_name || "").trim();
+		itemRow.design_name = itemRow.custom_design_name;
+	}
+	// Lamination label GSM breakdown from PE grid / options when SPI fields are empty.
+	const optFabric = cint(
+		(options && (options.fabric_gsm || options.custom_fabric_gsm)) || 0
+	);
+	const optLam = cint(
+		(options && (options.lam_gsm || options.custom_lam_gsm || options.lamination_gsm)) || 0
+	);
+	const optBopp = cint(
+		(options && (options.bopp_gsm || options.custom_bopp_gsm)) || 0
+	);
+	if (optFabric > 0) {
+		itemRow.custom_fabric_gsm = optFabric;
+		itemRow.fabric_gsm = optFabric;
+	}
+	if (optLam > 0) {
+		itemRow.custom_lam_gsm = optLam;
+		itemRow.lam_gsm = optLam;
+	}
+	if (optBopp > 0) {
+		itemRow.custom_bopp_gsm = optBopp;
+		itemRow.bopp_gsm = optBopp;
+	}
+	// Sheet Cutting packing qty from PE grid when SPI fields are empty/stale.
+	const optPcs = cint(
+		(options && (options.custom_pcs_per_bundle || options.pcs_per_bundle)) || 0
+	);
+	const optBun = cint(
+		(options && (options.custom_bundle_per_bora || options.bundle_per_bora)) || 0
+	);
+	const optSheet = String(
+		(options && (options.custom_sheet_size || options.sheet_size)) || ""
+	).trim();
+	if (optPcs > 0) {
+		itemRow.custom_pcs_per_bundle = optPcs;
+	}
+	if (optBun > 0) {
+		itemRow.custom_bundle_per_bora = optBun;
+	}
+	if (optSheet) {
+		itemRow.custom_sheet_size = optSheet;
+	}
 	const frm = production_entry.spr_label.build_frm(doc);
 	const operatorId = String((options && options.operator) || "").trim();
 	if (operatorId) {
 		frm.doc._print_operator_id = operatorId;
+	}
+	// Export / PP Fabric / Raha: call dedicated layout directly (bundle override can miss).
+	const spec = doc._label_template || null;
+	const fields = (spec && spec.fields) || {};
+	const wantPp =
+		!!(spec && (spec.export_layout || fields.export_layout)) ||
+		(typeof frappe.is_pp_fabric_label_spec === "function" &&
+			frappe.is_pp_fabric_label_spec(spec, doc)) ||
+		/raha|pp fabric|polypropylene|fabric\s*\/\s*netting/i.test(
+			String((spec && (spec.base_template || spec.name)) || doc.custom_label || "")
+		);
+	if (wantPp && typeof frappe.print_pp_fabric_netting_label === "function") {
+		frappe.print_pp_fabric_netting_label(
+			itemRow,
+			frm,
+			spec || {
+				name: doc.custom_label,
+				base_template: "PP Fabric",
+				export_layout: 1,
+				from_template: 1,
+				fields: fields,
+			},
+			{
+				gsm:
+					typeof spr_format_lamination_gsm_label === "function"
+						? spr_format_lamination_gsm_label(itemRow, frm, itemRow.gsm || "")
+						: itemRow.gsm || "",
+				color: itemRow.color || "",
+				quality: itemRow.quality || "",
+				width_inch: itemRow.width_inch || "",
+			},
+			fields
+		);
+		return;
 	}
 	if (typeof frappe.generate_sticker_flow === "function") {
 		frappe.generate_sticker_flow(row, frm);

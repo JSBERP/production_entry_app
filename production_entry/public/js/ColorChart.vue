@@ -609,17 +609,17 @@
                         </td>
                         <td class="p-2 border">
                             <select class="w-full border p-1 rounded font-bold text-gray-700" style="font-size: 12px;" v-model="mix.quality" :disabled="mix._submitted" @change="debouncedSaveMixRolls()">
-                                <option value="Virgin Mix">Virgin Mix</option>
-                                <option value="Eco Mix">Eco Mix</option>
-                                <option value="Deluxe Mix">Deluxe Mix</option>
+                                <option value="VIRGIN MIX">VIRGIN MIX</option>
+                                <option value="MID MIX">MID MIX</option>
+                                <option value="LOW QUALITY MIX">LOW QUALITY MIX</option>
                             </select>
                         </td>
                         <td class="p-2 border">
                             <select class="w-full border p-1 rounded font-bold text-gray-700" style="font-size: 12px;" v-model="mix.clType" :disabled="mix._submitted" @change="debouncedSaveMixRolls()">
-                                <option value="Color Mix">Color Mix</option>
-                                <option value="Beige Mix">Beige Mix</option>
-                                <option value="White Mix">White Mix</option>
-                                <option value="Black Mix">Black Mix</option>
+                                <option value="MB - White Mix">MB - White Mix</option>
+                                <option value="MB - Black Mix">MB - Black Mix</option>
+                                <option value="MB - Color Mix">MB - Color Mix</option>
+                                <option value="MB - Beige Mix">MB - Beige Mix</option>
                             </select>
                         </td>
                         <td class="p-2 border">
@@ -1525,7 +1525,7 @@ function _buildRawMixRolls() {
                 if (q && q !== "RECYCLE") mixName = `GPKL - ${q} MIX`;
                 else if (!q) mixName = "COLOURMIX";
 
-                const quality = (q.includes("ECO") || q.includes("ECO SPECIAL")) ? "Eco Mix" : q.includes("DELUXE") ? "Deluxe Mix" : "Virgin Mix";
+                const quality = suggestMixQualityFromJob(q);
                 const clType = getMixColorType(cur.color, next.color);
 
                 results.push({
@@ -1605,8 +1605,8 @@ async function rebuildMixRolls() {
         const s = savedMap[key];
         if (s) {
             row.mixName = s.isRecycle ? "RECYCLE" : (s.mixName || row.mixName);
-            row.quality = s.quality || row.quality || "Virgin Mix";
-            row.clType = s.clType || row.clType || "Color Mix";
+            row.quality = s.quality || row.quality || "VIRGIN MIX";
+            row.clType = s.clType || row.clType || "MB - Color Mix";
             row.gsm = s.gsm || row.gsm;
             row.shaft = s.shaft || "";
             row.no_of_shaft = s.no_of_shaft || s.no_of_shafts || 1;
@@ -1724,8 +1724,8 @@ function addMixRow() {
         color1: '',
         color2: '',
         mixName: 'GPKL - GOLD MIX',
-        quality: 'Virgin Mix',
-        clType: 'Color Mix',
+        quality: 'VIRGIN MIX',
+        clType: 'MB - Color Mix',
         gsm: '',
         shaft: '',
         no_of_shaft: 1,
@@ -1748,13 +1748,25 @@ function onMixColorChange(mix) {
     debouncedSaveMixRolls();
 }
 
+function suggestMixQualityFromJob(q) {
+    const u = String(q || "").toUpperCase();
+    if (u.includes("LOW QUALITY") || u.includes("LOW QUAL")) return "LOW QUALITY MIX";
+    if (u.includes("MID MIX") || u.includes("ECO") || u.includes("CLASSIC")) return "MID MIX";
+    if (u.includes("DELUXE")) return "LOW QUALITY MIX";
+    return "VIRGIN MIX";
+}
+
 function getMixColorType(c1, c2) {
     const p1 = getColorPriority(c1);
     const p2 = getColorPriority(c2);
-    if (p1 <= 6 && p2 <= 6) return "White Mix";
-    if (p1 === 90 && p2 === 90) return "Black Mix";
-    if ((p1 >= 95 && p1 <= 96) || (p2 >= 95 && p2 <= 96)) return "Beige Mix";
-    return "Color Mix";
+    const u1 = String(c1 || "").toUpperCase();
+    const u2 = String(c2 || "").toUpperCase();
+    if (p1 <= 6 && p2 <= 6) return "MB - White Mix";
+    if (u1.includes("BLACK") && u2.includes("BLACK")) return "MB - Black Mix";
+    if (u1.includes("BEIGE") || u2.includes("BEIGE")) return "MB - Beige Mix";
+    if (p1 === 90 && p2 === 90) return "MB - Black Mix";
+    if ((p1 >= 95 && p1 <= 96) || (p2 >= 95 && p2 <= 96)) return "MB - Beige Mix";
+    return "MB - Color Mix";
 }
 
 function parseShaftTotalInches(shaft) {
@@ -4986,7 +4998,24 @@ async function autoAllocate() {
     for (const item of groupItems) {
         const itemWidth = parseFloat(item.width || 0);
         const itemTonnage = (item.qty || 0) / 1000;
-        
+        // Never reshuffle an already-assigned Unit 1–4 / machine unit.
+        // Auto-allocate only fills blank / UNASSIGNED (same rule as Planning sheet save).
+        const curUnitRaw = String(item.unit || "").trim();
+        const curUnitUp = curUnitRaw.toUpperCase().replace(/\s+/g, "");
+        const alreadyAssigned =
+            curUnitRaw &&
+            !curUnitUp.includes("UNASSIGNED") &&
+            curUnitUp !== "NONE" &&
+            curUnitUp !== "NA";
+        if (alreadyAssigned) {
+            const loadKey =
+                ["Unit 1", "Unit 2", "Unit 3", "Unit 4"].find(
+                    (u) => u.replace(/\s+/g, "").toUpperCase() === curUnitUp || curUnitUp.includes(`UNIT${u.slice(-1)}`)
+                ) || curUnitRaw;
+            if (batchLoads[loadKey] != null) batchLoads[loadKey] += itemTonnage;
+            continue;
+        }
+
         let bestUnit = null;
         let minWaste = Infinity;
         

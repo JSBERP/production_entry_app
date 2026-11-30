@@ -168,7 +168,7 @@ const MADURAI_DISTANCES = {
     "Idukki": 145, "Karur": 140, "Tiruchirappalli": 135, "Trichy": 135, "Tirunelveli": 155,
     "Thoothukudi": 160, "Tuticorin": 160, "Perambalur": 160, "Ariyalur": 175, "Thanjavur": 175,
     "Pollachi": 180, "Kottayam": 185, "Namakkal": 200, "Alappuzha": 200, "Alleppey": 200,
-    "Thodupuzha": 205, "Padmanabhapuram": 205, "Coimbatore": 210, "Tirupur": 215, "Kumbakonam": 215,
+    "Thodupuzha": 205, "Padmanabhapuram": 205, "Coimbatore": 210, "Tirupur": 215, "Tiruppur": 215, "Kumbakonam": 215,
     "Ernakulam": 220, "Kochi": 220, "Cochin": 220, "Salem": 220, "Nagercoil": 230, "Erode": 240,
     "Pala": 195, "Changanacherry": 195, "Pathanamthitta": 215, "Kollam": 250, "Quilon": 250,
     "Palakkad": 250, "Mayiladuthurai": 250, "Kanyakumari": 250, "Nilgiris": 265, "Ooty": 265,
@@ -198,9 +198,172 @@ function get_distance_from_madurai(city) {
     return 0;
 }
 
+/** party_location / distance are read_only — set_value ignores them unless we force. */
+function jsb_club_force_set(cdt, cdn, fieldname, value) {
+	const row = locals[cdt] && locals[cdt][cdn];
+	if (!row) return Promise.resolve();
+	row[fieldname] = value;
+	const df = frappe.meta.get_docfield(cdt, fieldname, cdn)
+		|| frappe.meta.get_docfield(cdt, fieldname);
+	const prev = df ? cint(df.read_only) : 0;
+	if (df) df.read_only = 0;
+	return frappe.model.set_value(cdt, cdn, fieldname, value).then(function () {
+		if (df) df.read_only = prev;
+	}).catch(function () {
+		if (df) df.read_only = prev;
+		row[fieldname] = value;
+	});
+}
+
+/** City on the row must follow the selected shipping Address, not the SO default. */
+function jsb_club_set_party_location(frm, row, city) {
+	city = (city || '').trim();
+	if (!row) return Promise.resolve();
+	const dist = city ? get_distance_from_madurai(city) : 0;
+	row.party_location = city;
+	row.distance_from_madurai = dist;
+	if (row._jsb_club_spec) {
+		row._jsb_club_spec.party_location = city;
+	}
+	if (window._jsb_club_row_specs && row.name) {
+		window._jsb_club_row_specs[row.name] = window._jsb_club_row_specs[row.name] || {};
+		window._jsb_club_row_specs[row.name].party_location = city;
+	}
+	const cdt = row.doctype || 'Clubbing Sheet Item';
+	const cdn = row.name;
+	if (!cdn) {
+		if (frm) frm.refresh_field('items');
+		return Promise.resolve();
+	}
+	return jsb_club_force_set(cdt, cdn, 'party_location', city).then(function () {
+		if (frappe.meta.get_docfield('Clubbing Sheet Item', 'distance_from_madurai')) {
+			return jsb_club_force_set(cdt, cdn, 'distance_from_madurai', dist);
+		}
+	}).then(function () {
+		if (frm) {
+			frm.refresh_field('items');
+			const grid = frm.get_field('items') && frm.get_field('items').grid;
+			const grid_row = grid && grid.grid_rows_by_docname && grid.grid_rows_by_docname[cdn];
+			if (grid_row) {
+				if (grid_row.refresh_field) {
+					grid_row.refresh_field('party_location');
+					if (frappe.meta.get_docfield('Clubbing Sheet Item', 'distance_from_madurai')) {
+						grid_row.refresh_field('distance_from_madurai');
+					}
+				}
+				if (grid_row.doc) {
+					grid_row.doc.party_location = city;
+					grid_row.doc.distance_from_madurai = dist;
+				}
+			}
+		}
+	});
+}
+
+function jsb_club_city_from_get_value(r) {
+	if (!r || r.message == null) return '';
+	if (typeof r.message === 'string') return r.message.trim();
+	return String((r.message.city != null ? r.message.city : '') || '').trim();
+}
+
+function jsb_club_apply_city_from_shipping_address(frm, cdt, cdn) {
+	const row = locals[cdt] && locals[cdt][cdn];
+	if (!row) return Promise.resolve();
+	const ship = (row.custom_shipping_address || '').trim();
+	if (!ship) {
+		return jsb_club_set_party_location(frm, row, '');
+	}
+	return frappe.db.get_value('Address', ship, 'city').then(function (r) {
+		return jsb_club_set_party_location(frm, row, jsb_club_city_from_get_value(r));
+	}).catch(function () {
+		return new Promise(function (resolve) {
+			frappe.call({
+				method: 'frappe.client.get_value',
+				args: { doctype: 'Address', filters: { name: ship }, fieldname: 'city' },
+				callback: function (r) {
+					jsb_club_set_party_location(frm, row, jsb_club_city_from_get_value(r)).then(resolve);
+				},
+				error: function () {
+					jsb_club_set_party_location(frm, row, '').then(resolve);
+				}
+			});
+		});
+	});
+}
+
+function jsb_club_refresh_cities_from_shipping(frm, rows) {
+	const list = (rows || frm.doc.items || []).filter(Boolean);
+	const jobs = list.map(function (row) {
+		if (!(row.custom_shipping_address || '').trim()) {
+			jsb_club_set_party_location(frm, row, '');
+			return Promise.resolve();
+		}
+		return frappe.db.get_value('Address', row.custom_shipping_address, 'city').then(function (r) {
+			return jsb_club_set_party_location(frm, row, jsb_club_city_from_get_value(r));
+		}).catch(function () {
+			return jsb_club_set_party_location(frm, row, '');
+		});
+	});
+	return Promise.all(jobs).then(function () {
+		const cities = [...new Set(list.map(function (r) { return r.party_location; }).filter(Boolean))];
+		if (!cities.length) {
+			frm.refresh_field('items');
+			return;
+		}
+		return new Promise(function (resolve) {
+			frappe.call({
+				method: DISTANCES_API,
+				args: { cities: cities },
+				callback: function (res) {
+					const distanceMap = res.message || {};
+					const distJobs = list.map(function (row) {
+						if (!row.party_location) return Promise.resolve();
+						const dist = distanceMap[row.party_location];
+						const next = dist !== undefined
+							? dist
+							: get_distance_from_madurai(row.party_location);
+						row.distance_from_madurai = next;
+						if (row.doctype && row.name && frappe.meta.get_docfield('Clubbing Sheet Item', 'distance_from_madurai')) {
+							return jsb_club_force_set(row.doctype, row.name, 'distance_from_madurai', next);
+						}
+						return Promise.resolve();
+					});
+					Promise.all(distJobs).then(function () {
+						frm.refresh_field('items');
+						resolve();
+					});
+				},
+				error: function () {
+					frm.refresh_field('items');
+					resolve();
+				}
+			});
+		});
+	});
+}
+
 const PLANNING_ORDERS_API = 'production_entry.production_planning.clubbing_api.get_planning_orders_for_clubbing';
 const DISTANCES_API = 'production_entry.production_planning.clubbing_api.get_distances_from_madurai';
-window.JSB_CLUB_PICKER_VER = 'v20260918d';
+window.JSB_CLUB_PICKER_VER = 'v20261016b';
+
+/** Loading Sequence select must accept Booking or the grid drops the value. */
+function jsb_club_ensure_booking_sequence(frm) {
+	const df = frappe.meta.get_docfield('Clubbing Sheet Item', 'loading_sequence');
+	if (!df) return;
+	const opts = String(df.options || '').split('\n').map(function (s) { return s.trim(); }).filter(Boolean);
+	if (opts.indexOf('Booking') === -1) {
+		opts.push('Booking');
+		df.options = opts.join('\n');
+	}
+	if (frm && frm.fields_dict && frm.fields_dict.items && frm.fields_dict.items.grid) {
+		const grid = frm.fields_dict.items.grid;
+		(grid.docfields || []).forEach(function (col) {
+			if (col.fieldname === 'loading_sequence' && String(col.options || '').indexOf('Booking') === -1) {
+				col.options = df.options;
+			}
+		});
+	}
+}
 // Always refresh helpers even if form.on already registered (old Client Script may open picker)
 window.__JSB_CLUB_SHEET_JS__ = window.JSB_CLUB_PICKER_VER;
 
@@ -300,10 +463,25 @@ window.jsb_club_apply_loading_sequence = function (frm) {
 		return [dist, beltIdx];
 	}
 
+	// Booking sequences only when Despatch Type is Booking (ignore stale Load Type=Booking
+	// after the user switches Despatch Type to Outside / Local / Customer).
+	if ((frm.doc.despatch_type || '') === 'Booking') {
+		items.forEach(item => { item.loading_sequence = 'Booking'; });
+		items.forEach((item, idx) => { item.idx = idx + 1; });
+		if (typeof window.jsb_club_flush_specs === 'function') {
+			window.jsb_club_flush_specs(frm);
+		}
+		frm.refresh_field('items');
+		return;
+	}
+
 	// Full Load truck type → every line is Full Load. Part Load never uses that label.
 	if (frm.doc.load_type === 'Full Load') {
 		items.forEach(item => { item.loading_sequence = 'Full Load'; });
 		items.forEach((item, idx) => { item.idx = idx + 1; });
+		if (typeof window.jsb_club_flush_specs === 'function') {
+			window.jsb_club_flush_specs(frm);
+		}
 		frm.refresh_field('items');
 		return;
 	}
@@ -369,7 +547,82 @@ window.jsb_club_apply_loading_sequence = function (frm) {
 
 	flat.forEach((item, idx) => { item.idx = idx + 1; });
 	frm.doc.items = flat;
+	if (typeof window.jsb_club_flush_specs === 'function') {
+		window.jsb_club_flush_specs(frm);
+	}
 	frm.refresh_field('items');
+};
+
+/** Qty and rolls from the planning popup. weight_kgs of 0 must not hide total_qty. */
+function jsb_club_spec_from_order(so) {
+	so = so || {};
+	const namedWeight = flt(so.weight_kgs);
+	const weight = namedWeight > 0
+		? namedWeight
+		: flt(so.total_qty || so.qty || so.total_weight || 0);
+	return {
+		weight_kgs: weight,
+		no_of_rolls: flt(so.no_of_rolls || so.rolls || 0),
+		// City is filled from custom_shipping_address (Address.city), not SO default.
+		party_location: '',
+		custom_planning_table_row: so.planning_table_row || so.name || '',
+		custom_planning_sheet: so.planning_sheet || '',
+		quality: so.quality || '',
+		color: so.color || '',
+		gsm: flt(so.gsm || 0),
+		planned_date: so.planned_date || '',
+		width_inch: flt(so.width_inch || so.inch || 0)
+	};
+}
+
+function jsb_club_remember_spec(row, spec) {
+	if (!row || !spec || !row.name) return;
+	window._jsb_club_row_specs = window._jsb_club_row_specs || {};
+	window._jsb_club_row_specs[row.name] = spec;
+	row._jsb_club_spec = spec;
+}
+
+/** Write popup qty onto the child row after grid refresh, which was leaving 0. */
+window.jsb_club_flush_specs = function (frm) {
+	if (!frm || !frm.doc) return;
+	(frm.doc.items || []).forEach(function (row) {
+		const spec = (row && row._jsb_club_spec)
+			|| (window._jsb_club_row_specs && window._jsb_club_row_specs[row.name]);
+		if (!spec) return;
+		row.weight_kgs = spec.weight_kgs;
+		row.no_of_rolls = spec.no_of_rolls;
+		// Do not overwrite party_location from SO city — shipping address owns it.
+		if (spec.custom_planning_table_row) row.custom_planning_table_row = spec.custom_planning_table_row;
+		if (spec.custom_planning_sheet) row.custom_planning_sheet = spec.custom_planning_sheet;
+		if (spec.quality) {
+			row.quality = spec.quality;
+			row.custom_quality = spec.quality;
+		}
+		if (spec.color) {
+			row.color = spec.color;
+			row.custom_color = spec.color;
+		}
+		if (spec.gsm) {
+			row.gsm = spec.gsm;
+			row.custom_gsm = spec.gsm;
+		}
+		if (spec.planned_date) {
+			row.planned_date = spec.planned_date;
+			row.custom_planned_date = spec.planned_date;
+		}
+		if (spec.width_inch) {
+			row.width_inch = spec.width_inch;
+			row.custom_width_inch = spec.width_inch;
+		}
+		if (row.doctype && row.name && frappe.model && frappe.model.set_value) {
+			frappe.model.set_value(row.doctype, row.name, 'weight_kgs', spec.weight_kgs);
+			frappe.model.set_value(row.doctype, row.name, 'no_of_rolls', spec.no_of_rolls);
+		}
+	});
+	frm.doc.total_weight = (frm.doc.items || []).reduce(function (s, r) {
+		return s + flt(r.weight_kgs);
+	}, 0);
+	frm.refresh_field('total_weight');
 };
 
 /** Add selected Planning rows — direct call; never depends on frm.events.process_selections. */
@@ -389,18 +642,37 @@ window.jsb_club_add_selected_items = function (frm, selections, orders_cache) {
 
 		let rows = [];
 		picked.forEach(so => {
-			let row = frm.add_child('items');
-			let rd = locals[row.doctype][row.name];
+			const spec = jsb_club_spec_from_order(so);
+			const party = so.party_code || so.custom_party_code || so.order_code || '';
+			let row = frm.add_child('items', {
+				customer: so.customer,
+				customer_name: so.customer_name || so.customer,
+				sales_order: so.sales_order || '',
+				party_code: party,
+				weight_kgs: spec.weight_kgs,
+				no_of_rolls: spec.no_of_rolls,
+				party_location: spec.party_location,
+				custom_planning_table_row: spec.custom_planning_table_row,
+				custom_planning_sheet: spec.custom_planning_sheet,
+				custom_quality: spec.quality,
+				custom_color: spec.color,
+				custom_gsm: spec.gsm,
+				custom_planned_date: spec.planned_date || '',
+				custom_despatch_customer: so.customer || '',
+				custom_shipping_address: so.shipping_address_name || ''
+			});
+			let rd = locals[row.doctype][row.name] || row;
+			jsb_club_remember_spec(rd, spec);
 			rd.customer = so.customer;
 			rd.customer_name = so.customer_name || so.customer;
 			rd.sales_order = so.sales_order || '';
-			rd.party_code = so.party_code || so.custom_party_code || so.order_code || '';
+			rd.party_code = party;
 			rd.order_code = rd.party_code;
-			rd.weight_kgs = flt(so.weight_kgs || so.total_qty);
-			rd.no_of_rolls = flt(so.no_of_rolls);
-			rd.party_location = so.city || '';
-			rd.custom_planning_table_row = so.planning_table_row || so.name || '';
-			rd.custom_planning_sheet = so.planning_sheet || '';
+			rd.weight_kgs = spec.weight_kgs;
+			rd.no_of_rolls = spec.no_of_rolls;
+			rd.party_location = spec.party_location;
+			rd.custom_planning_table_row = spec.custom_planning_table_row;
+			rd.custom_planning_sheet = spec.custom_planning_sheet;
 			// Despatch Customer defaults from Planning/SO customer — editable for emergency reallocation
 			if (has_field('custom_despatch_customer')) {
 				rd.custom_despatch_customer = so.customer || '';
@@ -436,38 +708,24 @@ window.jsb_club_add_selected_items = function (frm, selections, orders_cache) {
 			rows.push(rd);
 		});
 		frm.refresh_field('items');
+		window.jsb_club_flush_specs(frm);
 		frm.doc.total_weight = rows.reduce((s, r) => s + flt(r.weight_kgs), 0);
 		frm.refresh_field('total_weight');
 
-		let cities = [...new Set(rows.map(r => r.party_location).filter(Boolean))];
+		function finishRows() {
+			window.jsb_club_flush_specs(frm);
+			frm.refresh_field('items');
+			setTimeout(function () { window.jsb_club_flush_specs(frm); }, 0);
+			setTimeout(function () { window.jsb_club_flush_specs(frm); }, 200);
+		}
 
-		function applyAndSave(distanceMap) {
-			rows.forEach(row => {
-				let dist = distanceMap[row.party_location];
-				row.distance_from_madurai = dist !== undefined ? dist : get_distance_from_madurai(row.party_location);
-			});
+		jsb_club_refresh_cities_from_shipping(frm, rows).then(function () {
 			jsb_club_clear_loading_sequence_lock(frm);
 			frm.trigger('recalculate_load_type');
 			frm.refresh_field('items');
 			setTimeout(function () { window.jsb_club_apply_loading_sequence(frm); }, 0);
 			setTimeout(function () { window.jsb_club_apply_loading_sequence(frm); }, 150);
-		}
-
-		if (!cities.length) {
-			jsb_club_clear_loading_sequence_lock(frm);
-			frm.trigger('recalculate_load_type');
-			return;
-		}
-
-		frappe.call({
-			method: DISTANCES_API,
-			args: { cities: cities },
-			callback: (res) => applyAndSave(res.message || {}),
-			error: () => {
-				let fallback = {};
-				cities.forEach(c => fallback[c] = get_distance_from_madurai(c));
-				applyAndSave(fallback);
-			}
+			setTimeout(finishRows, 250);
 		});
 	};
 
@@ -669,6 +927,10 @@ frappe.ui.form.on('Clubbing Sheet', {
             }, __('Actions'));
         }
 
+        jsb_club_ensure_booking_sequence(frm);
+        if ((frm.doc.despatch_type || '') === 'Booking' && (frm.doc.load_type || '') !== 'Booking') {
+            frm.set_value('load_type', 'Booking');
+        }
         frm.trigger('show_load_type_indicator');
         frm.trigger('toggle_loading_sequence_visibility');
         frm.trigger('set_vehicle_no_options');
@@ -802,10 +1064,39 @@ frappe.ui.form.on('Clubbing Sheet', {
             frm.set_intro(__("Full Load — dedicated vehicle."), "blue");
         } else if (frm.doc.load_type === "Part Load") {
             frm.set_intro(customers.length > 1 ? __("Part Load — multiple orders clubbed.") : __("Part Load — needs clubbing."), "orange");
+        } else if (frm.doc.load_type === "Booking" || frm.doc.despatch_type === "Booking") {
+            frm.set_intro(__("Booking — loading sequence is Booking on every row."), "blue");
+        }
+    },
+
+    despatch_type: function (frm) {
+        if ((frm.doc.despatch_type || '') === 'Booking') {
+            jsb_club_ensure_booking_sequence(frm);
+            if ((frm.doc.load_type || '') !== 'Booking') {
+                frm.set_value('load_type', 'Booking');
+                return;
+            }
+            frm.trigger('calculate_loading_sequence');
+            return;
+        }
+        // Outside / Local / Customer / etc. — drop sticky Booking load_type + lock, recalc.
+        jsb_club_clear_loading_sequence_lock(frm);
+        const after = function () {
+            frm.trigger('recalculate_load_type');
+        };
+        if ((frm.doc.load_type || '') === 'Booking') {
+            frm.set_value('load_type', '').then(after);
+        } else {
+            after();
         }
     },
 
     load_type: function (frm) {
+        jsb_club_ensure_booking_sequence(frm);
+        if ((frm.doc.despatch_type || '') === 'Booking' && (frm.doc.load_type || '') !== 'Booking') {
+            frm.set_value('load_type', 'Booking');
+            return;
+        }
         jsb_club_clear_loading_sequence_lock(frm);
         frm.trigger('show_load_type_indicator');
         frm.trigger('toggle_loading_sequence_visibility');
@@ -831,6 +1122,22 @@ frappe.ui.form.on('Clubbing Sheet', {
 
         let customers = Object.keys(customer_weights);
         let full_load_customers = customers.filter(c => customer_weights[c] >= 5000);
+
+        // Only Despatch Type Booking forces Booking load/sequences.
+        if ((frm.doc.despatch_type || '') === 'Booking') {
+            jsb_club_ensure_booking_sequence(frm);
+            const applyBooking = function () {
+                frm.trigger('show_load_type_indicator');
+                frm.trigger('toggle_loading_sequence_visibility');
+                window.jsb_club_apply_loading_sequence(frm);
+            };
+            if ((frm.doc.load_type || '') === 'Booking') {
+                applyBooking();
+            } else {
+                frm.set_value('load_type', 'Booking').then(applyBooking);
+            }
+            return;
+        }
 
         // Soft warn when ≥5000 kg customer is mixed with others — still Part Load so save works.
         let nextType = '';
@@ -940,8 +1247,8 @@ window._jsb_club_picker_impl = function (frm) {
         let orders = [];
         let selected_orders = new Set();
 
-        d.$wrapper.on('change', '.so-checkbox', function () {
-            let name = $(this).data('name');
+		d.$wrapper.on('change', '.so-checkbox', function () {
+            let name = $(this).attr('data-name');
             if (!name) return;
             if ($(this).prop('checked')) selected_orders.add(name);
             else selected_orders.delete(name);
@@ -951,7 +1258,7 @@ window._jsb_club_picker_impl = function (frm) {
             let is_checked = $(this).prop('checked');
             d.$wrapper.find('.so-checkbox').each(function () {
                 $(this).prop('checked', is_checked);
-                let name = $(this).data('name');
+                let name = $(this).attr('data-name');
                 if (!name) return;
                 if (is_checked) selected_orders.add(name);
                 else selected_orders.delete(name);
@@ -1084,6 +1391,8 @@ frappe.ui.form.on('Clubbing Sheet Item', {
                     filters: { customer: cust || '' }
                 };
             });
+            // Keep city in sync when opening the row editor
+            jsb_club_apply_city_from_shipping_address(frm, cdt, cdn);
         }
     },
 
@@ -1092,6 +1401,7 @@ frappe.ui.form.on('Clubbing Sheet Item', {
         if (frappe.meta.get_docfield('Clubbing Sheet Item', 'custom_shipping_address')) {
             frappe.model.set_value(cdt, cdn, 'custom_shipping_address', '');
         }
+        jsb_club_set_party_location(frm, locals[cdt][cdn], '');
     },
 
     custom_despatch_customer(frm, cdt, cdn) {
@@ -1100,6 +1410,36 @@ frappe.ui.form.on('Clubbing Sheet Item', {
         if (frappe.meta.get_docfield('Clubbing Sheet Item', 'custom_shipping_address')) {
             frappe.model.set_value(cdt, cdn, 'custom_shipping_address', '');
         }
+        jsb_club_set_party_location(frm, locals[cdt][cdn], '');
+    },
+
+    custom_shipping_address(frm, cdt, cdn) {
+        jsb_club_apply_city_from_shipping_address(frm, cdt, cdn).then(function () {
+            const row = locals[cdt] && locals[cdt][cdn];
+            if (!row || !row.party_location) {
+                frm.trigger('recalculate_load_type');
+                return;
+            }
+            frappe.call({
+                method: DISTANCES_API,
+                args: { cities: [row.party_location] },
+                callback: function (res) {
+                    const distanceMap = res.message || {};
+                    const dist = distanceMap[row.party_location];
+                    row.distance_from_madurai = dist !== undefined
+                        ? dist
+                        : get_distance_from_madurai(row.party_location);
+                    if (frappe.meta.get_docfield('Clubbing Sheet Item', 'distance_from_madurai')) {
+                        frappe.model.set_value(cdt, cdn, 'distance_from_madurai', row.distance_from_madurai);
+                    }
+                    frm.refresh_field('items');
+                    frm.trigger('recalculate_load_type');
+                },
+                error: function () {
+                    frm.trigger('recalculate_load_type');
+                }
+            });
+        });
     },
 
     loading_sequence(frm, cdt, cdn) {

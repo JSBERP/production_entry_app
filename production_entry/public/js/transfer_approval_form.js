@@ -3,7 +3,14 @@ const TL_API = "production_entry.production_planning.transfer_logistics";
 
 function can_act_on_transfer_approval() {
 	return frappe.user_roles.some((r) =>
-		["System Manager", "Manufacturing Manager", "Administrator"].includes(r)
+		[
+			"System Manager",
+			"Manufacturing Manager",
+			"Administrator",
+			"Co-ordinator",
+			"Coordinator",
+			"Despatch/Transfer Approver",
+		].includes(r)
 	);
 }
 
@@ -24,7 +31,7 @@ frappe.ui.form.on("Transfer Approval", {
 				frm.add_custom_button(__("Reject"), () => reject_transfer(frm), __("Reject"));
 			} else {
 				frm.dashboard.add_comment(
-					__("Only Manufacturing Manager / System Manager can approve transfers."),
+					__("Only Manufacturing Manager / System Manager / Co-ordinator can approve transfers."),
 					"blue",
 					true
 				);

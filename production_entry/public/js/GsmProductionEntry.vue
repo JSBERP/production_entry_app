@@ -71,15 +71,21 @@
     <!-- Entry tab -->
     <div v-show="pageTab === 'entry'" class="gpe-layout gpe-layout-entry">
       <aside class="gpe-sidebar gpe-card">
-        <h3>{{ isFlexoEntry ? "Flexo Printing Orders" : isLaminationMode ? "Lamination Orders" : "Orders & Jobs" }}</h3>
+        <h3>{{ isFlexoEntry ? "Flexo Printing Orders" : isLaminationMode ? "Lamination Orders" : isSheetCuttingEntry ? "Sheet Cutting Orders" : "Orders & Jobs" }}</h3>
         <p class="gpe-hint">
           <template v-if="isFlexoEntry">Flexo printing orders only. Confirm selection, then add roll rows.</template>
           <template v-else-if="isLaminationMode">Order-based entry. Confirm selection, add fabric/BOPP inputs, then output rolls.</template>
+          <template v-else-if="isSheetCuttingEntry">PP-submitted sheet cutting orders. Confirm selection, create SPR, then add roll rows.</template>
           <template v-else>PP shaft jobs. Confirm selection, then add roll rows.</template>
         </p>
         <div v-if="shiftOpened && selectionLocked && selectedEntries.length" class="gpe-session-panel">
           <div class="gpe-session-panel-head">Locked session · {{ selectedEntries.length }} job(s)</div>
-          <div v-for="e in selectedEntries" :key="e.key" class="gpe-session-entry">
+          <div
+            v-for="e in selectedEntries"
+            :key="e.key"
+            class="gpe-session-entry"
+            :class="sessionEntryProgressClass(e)"
+          >
             <strong>{{ e.orderCode }}</strong>
             <span>Job {{ e.jobId || e.job_id }} · {{ e.gsm }} GSM</span>
             <span v-if="e.combination_label">{{ e.combination_label }}</span>
@@ -112,8 +118,12 @@
             <span class="gpe-day-rem">Rem {{ formatKg(grp.dayRemKg) }} Kg</span>
           </div>
           <div v-if="grp.quality || grp.color" class="gpe-order-spec">
-            <span v-if="grp.quality" class="gpe-spec-chip gpe-spec-quality">{{ grp.quality }}</span>
-            <span v-if="grp.color" class="gpe-spec-chip gpe-spec-color">{{ grp.color }}</span>
+            <span v-if="grp.quality" class="gpe-spec-chip gpe-spec-quality">{{ formatTitleCase(grp.quality) }}</span>
+            <span v-if="grp.color" class="gpe-spec-chip gpe-spec-color">{{ formatTitleCase(grp.color) }}</span>
+          </div>
+          <div v-if="(isLaminationMode || isFlexoEntry) && (grp.designCode || grp.designName)" class="gpe-order-spec">
+            <span v-if="grp.designCode" class="gpe-spec-chip">Design code {{ grp.designCode }}</span>
+            <span v-if="grp.designName" class="gpe-spec-chip">Design name {{ grp.designName }}</span>
           </div>
           <label
             v-for="job in grp.jobs"
@@ -137,12 +147,13 @@
                 <span class="gpe-job-gsm">{{ job.gsm }} GSM</span>
               </div>
               <div v-if="job.quality || job.color" class="gpe-job-spec">
-                <span v-if="job.quality" class="gpe-spec-chip gpe-spec-quality">{{ job.quality }}</span>
-                <span v-if="job.color" class="gpe-spec-chip gpe-spec-color">{{ job.color }}</span>
+                <span v-if="job.quality" class="gpe-spec-chip gpe-spec-quality">{{ formatTitleCase(job.quality) }}</span>
+                <span v-if="job.color" class="gpe-spec-chip gpe-spec-color">{{ formatTitleCase(job.color) }}</span>
               </div>
               <div v-if="!showSpecCard" class="gpe-job-combination">{{ job.combination_label || "—" }}</div>
               <div v-else class="gpe-job-combination">
-                <template v-if="jobSpecWidth(job)">{{ jobSpecWidth(job) }}"</template>
+                <template v-if="isSheetCuttingEntry && jobSheetSize(job)">{{ jobSheetSize(job) }}</template>
+                <template v-else-if="jobSpecWidth(job)">{{ jobSpecWidth(job) }}"</template>
                 <template v-else-if="job.combination_label">{{ job.combination_label }}</template>
                 <template v-else>—</template>
               </div>
@@ -155,7 +166,7 @@
                 <span class="gpe-day-target">Job Tgt {{ formatKg(job.job_target_kg) }} Kg</span>
                 <span class="gpe-day-rem">Rem {{ formatKg(job.job_remaining_kg) }} Kg</span>
               </div>
-              <div v-if="!isLaminationMode && !isSlittingEntry && !isFlexoEntry" class="gpe-dual-meter" :class="{ 'gpe-dual-meter-full': job.quota_full }">
+              <div v-if="!usesOrderCardSidebar" class="gpe-dual-meter" :class="{ 'gpe-dual-meter-full': job.quota_full }">
                 <div class="gpe-meter-col">
                   <span class="gpe-meter-label">Shafts</span>
                   <span class="gpe-meter-frac">
@@ -177,6 +188,9 @@
               </div>
               <div v-else-if="isSlittingEntry" class="gpe-job-remaining">
                 Add Roll Row opens bundle packaging.
+              </div>
+              <div v-else-if="isSheetCuttingEntry" class="gpe-job-remaining">
+                Sheet cutting order — add roll rows after Create SPR.
               </div>
               <div class="gpe-meter-context">{{ shift }} · {{ formatPlannedDate(runDate) }}</div>
               <div v-if="cint(job.today_rolls) > 0" class="gpe-shift-breakdown">
@@ -222,7 +236,7 @@
               <span v-else-if="activeMixRoll?.spr_name === mix.spr_name && mix.spr_name" class="gpe-chip gpe-chip-draft">Active</span>
             </div>
             <div class="gpe-mix-roll-meta">
-              <span>{{ mix.color_transition }}</span>
+              <span>{{ formatColorDisplay(mix.color_transition) }}</span>
               <span v-if="mix.job_id" class="gpe-muted">Job {{ mix.job_id }}</span>
               <span>{{ mix.gsm }} GSM · {{ mix.shaft || "—" }}</span>
               <span class="gpe-mix-counts">
@@ -245,7 +259,7 @@
           </div>
           <div v-if="shiftOpened && activeMixRoll" class="gpe-mix-active-banner">
             Active: <strong>{{ activeMixRoll.label }}</strong>
-            <span class="gpe-muted">{{ activeMixRoll.job_id ? activeMixRoll.job_id + " · " : "" }}{{ activeMixRoll.color_transition }} · {{ activeMixRoll.gsm }} GSM · {{ activeMixRoll.shaft }}</span>
+            <span class="gpe-muted">{{ activeMixRoll.job_id ? activeMixRoll.job_id + " · " : "" }}{{ formatColorDisplay(activeMixRoll.color_transition) }} · {{ activeMixRoll.gsm }} GSM · {{ activeMixRoll.shaft }}</span>
             <span class="gpe-muted">Use Add Roll Row — order code {{ activeMixRoll.label }}</span>
             <button type="button" class="gpe-link-btn" @click="clearActiveMixRoll">Remove from this shift</button>
           </div>
@@ -271,13 +285,17 @@
                 <span class="gpe-day-rem">Rem {{ formatKg(grp.dayRemKg) }} Kg</span>
               </div>
               <div v-if="grp.quality || grp.color" class="gpe-order-spec">
-                <span v-if="grp.quality" class="gpe-spec-chip gpe-spec-quality">{{ grp.quality }}</span>
-                <span v-if="grp.color" class="gpe-spec-chip gpe-spec-color">{{ grp.color }}</span>
+                <span v-if="grp.quality" class="gpe-spec-chip gpe-spec-quality">{{ formatTitleCase(grp.quality) }}</span>
+                <span v-if="grp.color" class="gpe-spec-chip gpe-spec-color">{{ formatTitleCase(grp.color) }}</span>
+              </div>
+              <div v-if="(isLaminationMode || isFlexoEntry) && (grp.designCode || grp.designName)" class="gpe-order-spec">
+                <span v-if="grp.designCode" class="gpe-spec-chip">Design code {{ grp.designCode }}</span>
+                <span v-if="grp.designName" class="gpe-spec-chip">Design name {{ grp.designName }}</span>
               </div>
               <label
                 v-for="job in grp.jobs"
                 :key="job.job_key"
-                class="gpe-job-card gpe-line-disabled"
+                class="gpe-job-card gpe-line-disabled gpe-job-completed"
                 :title="job.tooltip"
               >
                 <input type="checkbox" class="gpe-line-check" disabled />
@@ -289,12 +307,13 @@
                     <span class="gpe-job-gsm">{{ job.gsm }} GSM</span>
                   </div>
                   <div v-if="job.quality || job.color" class="gpe-job-spec">
-                    <span v-if="job.quality" class="gpe-spec-chip gpe-spec-quality">{{ job.quality }}</span>
-                    <span v-if="job.color" class="gpe-spec-chip gpe-spec-color">{{ job.color }}</span>
+                    <span v-if="job.quality" class="gpe-spec-chip gpe-spec-quality">{{ formatTitleCase(job.quality) }}</span>
+                    <span v-if="job.color" class="gpe-spec-chip gpe-spec-color">{{ formatTitleCase(job.color) }}</span>
                   </div>
                   <div v-if="!showSpecCard" class="gpe-job-combination">{{ job.combination_label || "—" }}</div>
                   <div v-else class="gpe-job-combination">
-                    <template v-if="jobSpecWidth(job)">{{ jobSpecWidth(job) }}"</template>
+                    <template v-if="isSheetCuttingEntry && jobSheetSize(job)">{{ jobSheetSize(job) }}</template>
+                    <template v-else-if="jobSpecWidth(job)">{{ jobSpecWidth(job) }}"</template>
                     <template v-else-if="job.combination_label">{{ job.combination_label }}</template>
                     <template v-else>—</template>
                   </div>
@@ -302,7 +321,7 @@
                     <span class="gpe-day-target">Job Tgt {{ formatKg(job.job_target_kg) }} Kg</span>
                     <span class="gpe-day-rem">Rem {{ formatKg(job.job_remaining_kg) }} Kg</span>
                   </div>
-                  <div v-if="!isLaminationMode && !isSlittingEntry && !isFlexoEntry" class="gpe-dual-meter gpe-dual-meter-done">
+                  <div v-if="!usesOrderCardSidebar" class="gpe-dual-meter gpe-dual-meter-done">
                     <div class="gpe-meter-col">
                       <span class="gpe-meter-label">Shafts</span>
                       <span class="gpe-meter-frac">
@@ -382,7 +401,7 @@
               <label>Unit <input v-model="headerUnit" type="text" readonly /></label>
               <div v-if="(headerUnit || filterUnit) && !isMixingExcluded" class="gpe-wastage-recycle-btns">
                 <button
-                  v-if="!isSlittingEntry"
+                  v-if="!isSlittingEntry && !isRewindingEntry"
                   type="button"
                   class="gpe-btn"
                   :disabled="!canOpenMixingSheet"
@@ -395,6 +414,12 @@
                   :disabled="!canOpenMixingSheet"
                   @click="openBreakdownDialog"
                 >Breakdown</button>
+                <button
+                  type="button"
+                  class="gpe-btn"
+                  :disabled="!canOpenMixingSheet"
+                  @click="openKapadaUsageDialog"
+                >Kapada Usage</button>
               </div>
               <div v-if="shiftOpened && sessionSprList.length" class="gpe-wastage-recycle-btns">
                 <button
@@ -404,7 +429,7 @@
                   @click="openWastageDialog"
                 >Wastage</button>
                 <button
-                  v-if="!isLaminationMode && !isSlittingEntry && !isFlexoEntry"
+                  v-if="!usesOrderCardSidebar && !isRewindingEntry"
                   type="button"
                   class="gpe-btn"
                   :disabled="!canOpenWastageRecycle"
@@ -442,15 +467,25 @@
               <label v-if="shiftOpened">Co-ordinator <input :value="coordinator" type="text" readonly /></label>
             </div>
             <div v-if="sessionSprList.length" class="gpe-spr-table-wrap gpe-spr-inline">
-              <div class="gpe-spr-table-title">Order · Label Type · SPR</div>
+              <div class="gpe-spr-table-title">Order · Label Type · Packing · Polybag · Insert Core · SPR</div>
               <table class="gpe-spr-table">
                 <thead>
-                  <tr><th>Order Code</th><th>Label Type</th><th>SPR</th></tr>
+                  <tr>
+                    <th>Order Code</th>
+                    <th>Label Type</th>
+                    <th>Packing</th>
+                    <th>Polybag Cons.</th>
+                    <th>Insert Core Cons.</th>
+                    <th>SPR</th>
+                  </tr>
                 </thead>
                 <tbody>
                   <tr v-for="s in sessionSprList" :key="s.pp_id">
                     <td>{{ s.order_code }}</td>
                     <td>{{ s.label_type || "Default" }}</td>
+                    <td>{{ s.packing || s.custom_packing || "—" }}</td>
+                    <td>{{ s.custom_polybag_consumption || "—" }}</td>
+                    <td>{{ s.custom_insert_core_consumption || "—" }}</td>
                     <td>
                       <button type="button" class="gpe-link-btn" @click="openSpr(s.spr_name)">{{ s.spr_name }}</button>
                     </td>
@@ -499,7 +534,7 @@
         <div class="gpe-create-spr-row" v-if="shiftOpened && selectionLocked && selectedEntries.length">
           <div class="gpe-create-spr-row-left">
             <button v-if="needsCreateSprs" type="button" class="gpe-btn primary gpe-btn-create-spr" :disabled="!canCreateSprs" @click="createSprs()">
-              {{ mixSprReady ? "Create SPR for new order" : "Create SPR" }}
+              {{ createSprButtonLabel }}
             </button>
             <span v-else class="gpe-spr-ready-badge" title="Draft SPRs exist for selected orders or active mix roll">SPRs ready ✓</span>
           </div>
@@ -580,22 +615,37 @@
                 <th class="gpe-num">Job</th>
                 <th>Quality</th>
                 <th>Color</th>
+                <th v-if="isLaminationMode || isFlexoEntry">Design Code</th>
+                <th v-if="isLaminationMode || isFlexoEntry">Design Name</th>
                 <th class="gpe-num">Sticker GSM</th>
-                <th class="gpe-num">Width (inches)</th>
-                <th class="gpe-num">Ordered Length (MTR)</th>
-                <th class="gpe-num">Produced Length (MTR)</th>
-                <th>Prod GSM</th>
+                <th v-if="isSheetCuttingEntry" class="gpe-num">Sheet Size</th>
+                <th v-else class="gpe-num">Width (inches)</th>
+                <th v-if="isSheetCuttingEntry" class="gpe-num">Pcs per Bundle</th>
+                <th v-if="isSheetCuttingEntry" class="gpe-num">Bundle per Bora</th>
+                <th v-if="isSheetCuttingEntry" class="gpe-num">Total Pcs</th>
+                <th v-if="!isSheetCuttingEntry" class="gpe-num">Ordered Length (MTR)</th>
+                <th v-if="!isSheetCuttingEntry" class="gpe-num">Produced Length (MTR)</th>
+                <th v-if="!isSheetCuttingEntry">Prod GSM</th>
                 <th>Batch</th>
                 <th>Net (Kgs)</th>
                 <th>Gross (Kgs)</th>
                 <th>Planned Qty (Kgs)</th>
                 <th>UOM</th>
                 <th>WO</th>
-                <th>Core</th>
-                <th class="gpe-num">Core Base Wt (Kg)</th>
-                <th>Polybag</th>
-                <th class="gpe-num">Diameter (inches)</th>
-                <th class="gpe-num">CBM (inches)</th>
+                <th v-if="isSheetCuttingEntry">Bora</th>
+                <th v-if="isSheetCuttingEntry" class="gpe-num">Bora Size</th>
+                <th v-if="isSheetCuttingEntry" class="gpe-num">Weight per Bora</th>
+                <th v-if="!isSheetCuttingEntry">Core Width</th>
+                <th v-if="!isSheetCuttingEntry">Core Type</th>
+                <th v-if="!isSheetCuttingEntry" class="gpe-num">Core Base Wt (Kg)</th>
+                <th v-if="!isSheetCuttingEntry" class="gpe-num">Insert Core</th>
+                <th v-if="!isSheetCuttingEntry && showInsertCoreDetailCols">Insert Core Width</th>
+                <th v-if="!isSheetCuttingEntry && showInsertCoreDetailCols">Insert Core Type</th>
+                <th v-if="!isSheetCuttingEntry && showInsertCoreDetailCols" class="gpe-num">Insert Core Base Wt</th>
+                <th v-if="!isSheetCuttingEntry">Polybag Size</th>
+                <th v-if="!isSheetCuttingEntry" class="gpe-num">Polybag (Kgs)</th>
+                <th v-if="!isSheetCuttingEntry" class="gpe-num">Diameter (inches)</th>
+                <th v-if="!isSheetCuttingEntry" class="gpe-num">CBM (inches)</th>
                 <th>Bay</th>
                 <th>Actions</th>
               </tr>
@@ -612,12 +662,40 @@
                   <span v-if="row.is_mix_roll_row" class="gpe-chip gpe-chip-mix">Mix</span>
                 </td>
                 <td class="gpe-num">{{ displayRollJobId(row) }}</td>
-                <td>{{ row.quality }}</td>
-                <td>{{ row.color }}</td>
+                <td>{{ formatTitleCase(row.quality) }}</td>
+                <td>{{ formatTitleCase(row.color) }}</td>
+                <td v-if="isLaminationMode || isFlexoEntry">{{ row.design_code || "" }}</td>
+                <td v-if="isLaminationMode || isFlexoEntry">{{ row.design_name || "" }}</td>
                 <td class="gpe-num">{{ row.gsm }}</td>
-                <td class="gpe-num">{{ widthDisplay(row) }}</td>
-                <td class="gpe-num">{{ row.meter_roll }}</td>
-                <td class="gpe-num">
+                <td v-if="isSheetCuttingEntry" class="gpe-num">{{ sheetSizeDisplay(row) }}</td>
+                <td v-else class="gpe-num">{{ widthDisplay(row) }}</td>
+                <td v-if="isSheetCuttingEntry" class="gpe-num">
+                  <input
+                    v-model.number="row.custom_pcs_per_bundle"
+                    type="number"
+                    step="1"
+                    min="0"
+                    inputmode="numeric"
+                    class="gpe-inp gpe-inp-narrow"
+                    :disabled="row.row_locked"
+                    @input="onSheetCuttingPcsInput(row)"
+                  />
+                </td>
+                <td v-if="isSheetCuttingEntry" class="gpe-num">
+                  <input
+                    v-model.number="row.custom_bundle_per_bora"
+                    type="number"
+                    step="1"
+                    min="0"
+                    inputmode="numeric"
+                    class="gpe-inp gpe-inp-narrow"
+                    :disabled="row.row_locked"
+                    @input="onSheetCuttingPcsInput(row)"
+                  />
+                </td>
+                <td v-if="isSheetCuttingEntry" class="gpe-num">{{ formatPcs(row.custom_total_pcs) }}</td>
+                <td v-if="!isSheetCuttingEntry" class="gpe-num">{{ row.meter_roll }}</td>
+                <td v-if="!isSheetCuttingEntry" class="gpe-num">
                   <div class="gpe-len-cell">
                   <input
                     v-model.number="row.produced_length_mtrs"
@@ -632,7 +710,7 @@
                   <span class="gpe-unit-suffix">MTR</span>
                   </div>
                 </td>
-                <td class="gpe-num">{{ row.produced_gsm }}</td>
+                <td v-if="!isSheetCuttingEntry" class="gpe-num">{{ row.produced_gsm }}</td>
                 <td class="gpe-num">{{ row.batch_no }}</td>
                 <td class="gpe-num">{{ formatKg(row.net_weight) }}</td>
                 <td class="gpe-num">
@@ -656,18 +734,95 @@
                     @click.prevent="openWorkOrder(row.work_order)"
                   >{{ row.work_order }}</a>
                 </td>
-                <td>
+                <td v-if="isSheetCuttingEntry">
+                  <select
+                    v-model="row.custom_bora"
+                    class="gpe-inp gpe-inp-wide"
+                    :disabled="row.row_locked"
+                    @focus="onBoraSelectFocus"
+                    @change="onBoraChange(row)"
+                  >
+                    <option value="">{{ boraOptions.length ? "—" : "No boras" }}</option>
+                    <option v-for="b in boraOptions" :key="b.name" :value="b.name">
+                      {{ b.item_name ? `${b.name} · ${b.item_name}` : b.name }}
+                    </option>
+                  </select>
+                </td>
+                <td v-if="isSheetCuttingEntry" class="gpe-num">{{ row.custom_bora_size || "—" }}</td>
+                <td v-if="isSheetCuttingEntry" class="gpe-num">{{ formatKg(row.custom_weight_per_bora) }}</td>
+                <td v-if="!isSheetCuttingEntry">
                   <select
                     v-model="row.custom_core_width_mm"
                     class="gpe-inp gpe-inp-wide"
                     :disabled="row.row_locked"
-                    @change="onRowEdit(row)"
+                    @change="onCoreWidthChange(row)"
                   >
                     <option v-for="opt in coreWidthOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
                   </select>
                 </td>
-                <td class="gpe-num">{{ coreBaseWeightDisplay(row) }}</td>
-                <td class="gpe-num">
+                <td v-if="!isSheetCuttingEntry">
+                  <select
+                    v-model="row.core_type"
+                    class="gpe-inp gpe-inp-wide"
+                    :disabled="row.row_locked || !coreTypesFor(row).length"
+                    @change="onCoreTypeChange(row)"
+                  >
+                    <option value="">—</option>
+                    <option v-for="opt in coreTypesFor(row)" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
+                  </select>
+                </td>
+                <td v-if="!isSheetCuttingEntry" class="gpe-num">{{ coreBaseWeightDisplay(row) }}</td>
+                <td v-if="!isSheetCuttingEntry" class="gpe-num">
+                  <input
+                    type="checkbox"
+                    class="gpe-inp"
+                    :checked="!!cint(row.custom_insert_core)"
+                    :disabled="row.row_locked"
+                    @change="onInsertCoreCheck(row, $event)"
+                  />
+                </td>
+                <td v-if="!isSheetCuttingEntry && showInsertCoreDetailCols">
+                  <select
+                    v-if="cint(row.custom_insert_core)"
+                    v-model="row.custom_insert_core_width_mm"
+                    class="gpe-inp gpe-inp-wide"
+                    :disabled="row.row_locked"
+                    @change="onInsertCoreWidthChange(row)"
+                  >
+                    <option value="">—</option>
+                    <option v-for="opt in insertCoreWidthOptions" :key="'icw-' + opt.value" :value="opt.value">{{ opt.label }}</option>
+                  </select>
+                </td>
+                <td v-if="!isSheetCuttingEntry && showInsertCoreDetailCols">
+                  <select
+                    v-if="cint(row.custom_insert_core)"
+                    v-model="row.insert_core_type"
+                    class="gpe-inp gpe-inp-wide"
+                    :disabled="row.row_locked || !insertCoreTypesFor(row).length"
+                    @change="onInsertCoreTypeChange(row)"
+                  >
+                    <option value="">—</option>
+                    <option v-for="opt in insertCoreTypesFor(row)" :key="'ict-' + opt.value" :value="opt.value">{{ opt.label }}</option>
+                  </select>
+                </td>
+                <td v-if="!isSheetCuttingEntry && showInsertCoreDetailCols" class="gpe-num">
+                  <template v-if="cint(row.custom_insert_core)">{{ insertCoreBaseWeightDisplay(row) }}</template>
+                </td>
+                <td v-if="!isSheetCuttingEntry">
+                  <select
+                    v-model="row.custom_polybag_size"
+                    class="gpe-inp gpe-inp-wide"
+                    :disabled="row.row_locked"
+                    @focus="onPolybagSizeSelectFocus"
+                    @change="onPolybagSizeChange(row)"
+                  >
+                    <option value="">{{ polybagSizeOptions.length ? "—" : "No polybags" }}</option>
+                    <option v-for="p in polybagSizeOptions" :key="p.name" :value="p.name">
+                      {{ p.item_name ? `${p.name} · ${p.item_name}` : p.name }}
+                    </option>
+                  </select>
+                </td>
+                <td v-if="!isSheetCuttingEntry" class="gpe-num">
                   <input
                     v-model.number="row.custom_polybag_kgs"
                     type="number"
@@ -678,7 +833,7 @@
                     @input="onPolybagInput(row)"
                   />
                 </td>
-                <td class="gpe-num">
+                <td v-if="!isSheetCuttingEntry" class="gpe-num">
                   <input
                     v-model.number="row.custom_diameter_inches"
                     type="number"
@@ -689,7 +844,7 @@
                     @input="onDiameterInput(row)"
                   />
                 </td>
-                <td class="gpe-num">{{ formatCbm(row.custom_cbm_cubic_meters) }}</td>
+                <td v-if="!isSheetCuttingEntry" class="gpe-num">{{ formatCbm(row.custom_cbm_cubic_meters) }}</td>
                 <td>
                   <select
                     v-model="row.custom_bay"
@@ -710,8 +865,9 @@
                     v-if="!row.row_locked"
                     type="button"
                     class="gpe-btn sm"
+                    :disabled="!!row._saving"
                     @click="saveRow(row)"
-                  >Save Row</button>
+                  >{{ row._saving ? "Saving…" : "Save Row" }}</button>
                   <button
                     v-else
                     type="button"
@@ -967,7 +1123,8 @@
                     <th>SPR</th>
                     <th>Status</th>
                     <th>WO</th>
-                    <th>Core</th>
+                    <th>Core Width</th>
+                    <th>Core Type</th>
                     <th class="gpe-num">Core Base Wt (Kg)</th>
                   </tr>
                 </thead>
@@ -980,8 +1137,8 @@
                     <td class="gpe-sticky-col gpe-sticky-0">{{ shiftRollLines(summaryShiftSummary).length - sidx }}</td>
                     <td class="gpe-sticky-col gpe-sticky-1">{{ row.party_code || "—" }}</td>
                     <td class="gpe-num">{{ row.job_id || "—" }}</td>
-                    <td>{{ row.quality || "—" }}</td>
-                    <td>{{ row.color || "—" }}</td>
+                    <td>{{ formatTitleCase(row.quality) || "—" }}</td>
+                    <td>{{ formatTitleCase(row.color) || "—" }}</td>
                     <td class="gpe-num">{{ row.gsm }}</td>
                     <td class="gpe-num">{{ widthDisplay(row) }}</td>
                     <td class="gpe-num">{{ row.meter_roll }}</td>
@@ -995,6 +1152,7 @@
                     <td><span :class="['gpe-chip', sprStatusChipClass(row.spr_status)]">{{ row.spr_status }}</span></td>
                     <td>{{ row.work_order || "—" }}</td>
                     <td>{{ row.custom_core_width_mm || "—" }}</td>
+                    <td>{{ coreTypeLabel(row) }}</td>
                     <td class="gpe-num">{{ coreBaseWeightDisplay(row) }}</td>
                   </tr>
                 </tbody>
@@ -1192,7 +1350,8 @@
                     <th>SPR</th>
                     <th>Status</th>
                     <th>WO</th>
-                    <th>Core</th>
+                    <th>Core Width</th>
+                    <th>Core Type</th>
                     <th class="gpe-num">Core Base Wt (Kg)</th>
                   </tr>
                 </thead>
@@ -1205,8 +1364,8 @@
                     <td class="gpe-sticky-col gpe-sticky-0">{{ shiftRollLines(shiftConsolidated).length - sidx }}</td>
                     <td class="gpe-sticky-col gpe-sticky-1">{{ row.party_code || "—" }}</td>
                     <td class="gpe-num">{{ row.job_id || "—" }}</td>
-                    <td>{{ row.quality || "—" }}</td>
-                    <td>{{ row.color || "—" }}</td>
+                    <td>{{ formatTitleCase(row.quality) || "—" }}</td>
+                    <td>{{ formatTitleCase(row.color) || "—" }}</td>
                     <td class="gpe-num">{{ row.gsm }}</td>
                     <td class="gpe-num">{{ widthDisplay(row) }}</td>
                     <td class="gpe-num">{{ row.meter_roll }}</td>
@@ -1220,6 +1379,7 @@
                     <td><span :class="['gpe-chip', sprStatusChipClass(row.spr_status)]">{{ row.spr_status }}</span></td>
                     <td>{{ row.work_order || "—" }}</td>
                     <td>{{ row.custom_core_width_mm || "—" }}</td>
+                    <td>{{ coreTypeLabel(row) }}</td>
                     <td class="gpe-num">{{ coreBaseWeightDisplay(row) }}</td>
                   </tr>
                 </tbody>
@@ -1433,7 +1593,8 @@
                   <th>SPR</th>
                   <th>Status</th>
                   <th>WO</th>
-                  <th>Core</th>
+                  <th>Core Width</th>
+                  <th>Core Type</th>
                   <th class="gpe-num">Core Base Wt (Kg)</th>
                 </tr>
               </thead>
@@ -1446,8 +1607,8 @@
                   <td class="gpe-sticky-col gpe-sticky-0">{{ shiftRollLines(prevShiftConsolidated).length - sidx }}</td>
                   <td class="gpe-sticky-col gpe-sticky-1">{{ row.party_code || "—" }}</td>
                   <td class="gpe-num">{{ row.job_id || "—" }}</td>
-                  <td>{{ row.quality || "—" }}</td>
-                  <td>{{ row.color || "—" }}</td>
+                  <td>{{ formatTitleCase(row.quality) || "—" }}</td>
+                  <td>{{ formatTitleCase(row.color) || "—" }}</td>
                   <td class="gpe-num">{{ row.gsm }}</td>
                   <td class="gpe-num">{{ widthDisplay(row) }}</td>
                   <td class="gpe-num">{{ row.meter_roll }}</td>
@@ -1461,6 +1622,7 @@
                   <td><span :class="['gpe-chip', sprStatusChipClass(row.spr_status)]">{{ row.spr_status }}</span></td>
                   <td>{{ row.work_order || "—" }}</td>
                   <td>{{ row.custom_core_width_mm || "—" }}</td>
+                  <td>{{ coreTypeLabel(row) }}</td>
                   <td class="gpe-num">{{ coreBaseWeightDisplay(row) }}</td>
                 </tr>
               </tbody>
@@ -1554,7 +1716,7 @@
             · Operator {{ operator || "—" }} · Supervisor {{ supervisor || "—" }} · Co-ordinator {{ coordinator || "—" }}
           </p>
           <div class="gpe-submit-summary-totals">
-            <span><strong>{{ submitConfirmRolls.length }}</strong> roll(s)</span>
+            <span><strong>{{ rollsPendingSubmit.length }}</strong> roll(s)</span>
             <span>Net <strong>{{ formatKg(submitConfirmNetKg) }}</strong> Kg</span>
             <span>Gross <strong>{{ formatKg(submitConfirmGrossKg) }}</strong> Kg</span>
           </div>
@@ -1591,7 +1753,7 @@
               </tr>
             </thead>
             <tbody>
-              <tr v-for="r in submitConfirmRolls" :key="r._id">
+              <tr v-for="r in rollsPendingSubmit" :key="r._id">
                 <td>{{ r.batch_no }}</td>
                 <td>{{ widthDisplay(r) }}</td>
                 <td>{{ r.party_code }}</td>
@@ -1604,7 +1766,7 @@
           <h4 class="gpe-submit-section-title">SPRs</h4>
           <ul class="gpe-submit-spr-list">
             <li v-for="s in allSubmitSprList" :key="s.spr_name">
-              {{ s.order_code }} · {{ s.label_type || "Default" }} · {{ s.spr_name }}
+              {{ s.order_code }} · {{ s.label_type || "Default" }} · {{ s.packing || s.custom_packing || "—" }} · {{ s.spr_name }}
             </li>
           </ul>
           <p class="gpe-hint">Submit {{ submitConfirmRolls.length }} roll(s) across {{ allSubmitSprList.length }} SPR(s)?</p>
@@ -1652,9 +1814,9 @@
 
     <!-- Shift ending reminder -->
     <div v-if="showShiftReminder" class="gpe-dialog-overlay">
-      <div class="gpe-dialog gpe-card">
-        <h3>Shift ending reminder</h3>
-        <p>It is time to close the shift. You will be redirected to Shift Wise Production Entry.</p>
+      <div class="gpe-dialog gpe-card gpe-shift-reminder">
+        <h3>{{ shiftReminderTitle }}</h3>
+        <p>Kindly close the shift. The shift time has ended.</p>
         <div class="gpe-dialog-actions">
           <button type="button" class="gpe-btn" @click="dismissShiftReminder">Later</button>
           <button type="button" class="gpe-btn primary" @click="closeShiftFromReminder">Go to Shift Wise Entry</button>
@@ -1681,8 +1843,8 @@
               <td>{{ line.orderCode }}</td>
               <td>{{ line.jobId || line.job_id }}</td>
               <template v-if="isLaminationMode || isFlexoEntry">
-                <td>{{ line.quality || "—" }}</td>
-                <td>{{ line.color || "—" }}</td>
+                <td>{{ formatTitleCase(line.quality) || "—" }}</td>
+                <td>{{ formatTitleCase(line.color) || "—" }}</td>
                 <td>{{ confirmLineGsm(line) }}</td>
                 <td>{{ confirmLineWidth(line) }}</td>
               </template>
@@ -1864,29 +2026,29 @@
           </label>
           <label>
             Mix Name
-            <input v-model="addMixRollForm.mixName" type="text" placeholder="GPKL - …" />
+            <input
+              :value="addMixRollForm.mixName"
+              type="text"
+              placeholder="GPKL - …"
+              autocomplete="off"
+              @input="onAddMixNameInput"
+            />
           </label>
           <label>
             From colour
-            <select
-              v-model="addMixRollForm.color1"
+            <div
+              ref="addMixColor1El"
+              class="gpe-add-mix-colour-link"
               :style="mixColorBadgeStyle(addMixRollForm.color1)"
-              @change="onAddMixRollColorChange"
-            >
-              <option value="">Select colour</option>
-              <option v-for="c in addMixRollColorOptions" :key="'from-' + c" :value="c">{{ c }}</option>
-            </select>
+            ></div>
           </label>
           <label>
             To colour
-            <select
-              v-model="addMixRollForm.color2"
+            <div
+              ref="addMixColor2El"
+              class="gpe-add-mix-colour-link"
               :style="mixColorBadgeStyle(addMixRollForm.color2)"
-              @change="onAddMixRollColorChange"
-            >
-              <option value="">Select colour</option>
-              <option v-for="c in addMixRollColorOptions" :key="'to-' + c" :value="c">{{ c }}</option>
-            </select>
+            ></div>
           </label>
           <label>
             Quality
@@ -1910,8 +2072,19 @@
           </label>
           <label class="gpe-add-mix-roll-span2">
             Shaft Details
-            <input v-model="addMixRollForm.shaft" type="text" placeholder="32 + 30..." />
-            <span v-if="addMixRollShaftHint" class="gpe-muted gpe-add-mix-roll-hint">{{ addMixRollShaftHint }}</span>
+            <input
+              :value="addMixRollForm.shaft"
+              type="text"
+              placeholder='32" + 32" + 32"'
+              autocomplete="off"
+              @input="onAddMixShaftInput"
+              @blur="onAddMixShaftBlur"
+            />
+            <span class="gpe-muted gpe-add-mix-roll-hint">
+              Format: 32" + 32" + 32"
+              <template v-if="addMixRollShaftHint"> · {{ addMixRollShaftHint }}</template>
+            </span>
+            <span v-if="addMixRollShaftError" class="gpe-add-mix-roll-error">{{ addMixRollShaftError }}</span>
           </label>
           <label>
             Weight (Kg)
@@ -1936,7 +2109,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { openProductionPlanPrintPreview } from "./pp_print_utils.js";
 import {
   openGsmWastageDialog,
@@ -1944,6 +2117,7 @@ import {
 } from "./gsm_wastage_recycle_dialog.js";
 import { openGsmMixingSheetDialog } from "./gsm_mixing_sheet_dialog.js";
 import { openGsmBreakdownDialog } from "./gsm_breakdown_dialog.js";
+import { openGsmKapadaUsageDialog } from "./gsm_kapada_usage_dialog.js";
 import { openGsmLotSampleDialog } from "./gsm_lot_sample_dialog.js";
 import { openGsmShiftConsumablesDialog } from "./gsm_shift_consumables_dialog.js";
 import {
@@ -1969,10 +2143,12 @@ import {
   upsertGsmMixRollFromEntry,
   MIX_QUALITY_OPTIONS,
   MIX_CL_TYPE_OPTIONS,
-  MIX_COLOR_OPTIONS,
   mixColorBadgeStyle,
   suggestMixClType,
   mixShaftHint,
+  formatMixShaftDetails,
+  isValidMixShaftDetails,
+  resolveColourMasterLabel,
 } from "./gsm_mix_roll.js";
 import {
   gsmOpenBundlePackaging,
@@ -2000,7 +2176,6 @@ import {
   sprNormalizeGrossWeightInput,
   sprRecalcRollRow,
   sprSanitizeGrossWeightTyping,
-  sprCoreBaseWeightKgs,
   sprShaftNoForRollIndex,
 } from "./spr_roll_entry_utils.js";
 
@@ -2050,6 +2225,15 @@ const showRollInputsBtn = computed(() => !!props.showRollInputs);
 const pageHeading = computed(() => String(props.pageTitle || "GSM Production Entry").trim());
 
 const processScopeKey = computed(() => String(props.processScope || "").trim());
+/** Default GSM fabric PE page (not lamination/slitting/flexo/etc.). */
+const isGsmFabricProductionEntry = computed(() => {
+  const slug = BOARD_SLUG.value;
+  const scope = processScopeKey.value;
+  if (scope && !["gsm", "fabric", "only_100"].includes(scope)) {
+    return false;
+  }
+  return !slug || slug === "gsm-production-entry" || slug === "gsm" || slug === "fabric-gsm";
+});
 const isLaminationEntryPage = computed(() => {
   return processScopeKey.value === "lamination_only" || BOARD_SLUG.value === "lamination-production-entry";
 });
@@ -2106,8 +2290,12 @@ const supervisor = ref("");
 const coordinator = ref("");
 /** Warehouse Bay options for current session unit (additive Bay column). */
 const bayOptions = ref([]);
+const boraOptions = ref([]);
+const polybagSizeOptions = ref([]);
 
 const rollLines = ref([]);
+/** Pending bundle row _ids already saved this session — blocks draft restore duplicates after Save Row. */
+const consumedPendingBundleIds = ref([]);
 const selectedEntries = ref([]);
 const selectionLocked = ref(false);
 const showCompletedOrders = ref(false);
@@ -2221,23 +2409,61 @@ function gsmErrorText(err) {
 }
 
 function isGsmSessionDeadError(err) {
-  const user = frappe.session?.user;
-  if (!user || user === "Guest") {
-    return true;
+  const status = Number(err?.status || err?.statusCode || err?.xhr?.status || 0);
+  // Validation and server faults are not an expired desk login.
+  if (status === 417 || status >= 500) {
+    return false;
   }
   const text = gsmErrorText(err);
-  // Do NOT treat bare "not whitelisted" / "method not allowed" as session death —
-  // those can be API/permission errors while Desk is still logged in (false Login expired).
+  // Frappe uses "Login to access" for a function that is not whitelisted.
+  // That is not a dead desk session, even if the boot user is Guest.
+  if (
+    text.includes("not whitelisted") ||
+    text.includes("method not allowed") ||
+    text.includes("not permitted")
+  ) {
+    return false;
+  }
+  const user = String(frappe.session?.user || "").trim();
+  // Only a real Guest session is logged out. A missing boot user is not.
+  if (user === "Guest") {
+    return true;
+  }
+  if (!text) {
+    return false;
+  }
   return (
     text.includes("login to access") ||
-    text.includes("not permitted to access this resource") ||
     text.includes("please log in to continue") ||
     text.includes("session expired") ||
     text.includes("authenticationerror") ||
     text.includes("csrftoken") ||
-    text.includes("csrf token") ||
-    (text.includes("not whitelisted") && text.includes("login to access"))
+    text.includes("csrf token")
   );
+}
+
+function gsmUserErrorMessage(err) {
+  let text = "";
+  const msgs = err?._server_messages;
+  if (typeof msgs === "string") {
+    try {
+      const parsed = JSON.parse(msgs);
+      if (Array.isArray(parsed) && parsed.length) {
+        const first = typeof parsed[0] === "string" ? JSON.parse(parsed[0]) : parsed[0];
+        text = first?.message || "";
+      }
+    } catch (e) {
+      text = "";
+    }
+  }
+  if (!text) {
+    text = err?.message || "";
+  }
+  text = String(text || "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+  if (!text || text === "session expired") {
+    return "";
+  }
+  return text.slice(0, 500);
 }
 
 function markGsmSessionExpired() {
@@ -2396,7 +2622,63 @@ function sessionSprRow(ppId) {
 
 function sessionSprIsSubmitted(ppId) {
   const row = sessionSprRow(ppId);
-  return !!(row && (row.submitted || cint(row.docstatus) === 1));
+  if (row?.spr_name) {
+    if (row.submitted || cint(row.docstatus) === 1) {
+      return true;
+    }
+    // Explicit draft in this session wins over stale Production Table chart meta.
+    if (cint(row.docstatus) === 0 || row.submitted === false) {
+      return false;
+    }
+  }
+  // Chart / job board may know the linked SPR is submitted before sessionSprs is refreshed.
+  const chart = ppChartMetaForPp(ppId);
+  return Number(chart?.spr_docstatus) === 1 && !!_cstr(chart?.spr_name || row?.spr_name);
+}
+
+/** Refresh session SPR draft/submitted flags from the server (localStorage can be stale). */
+async function syncSessionSprDocstatuses() {
+  const entries = Object.entries(sessionSprs.value || {});
+  const names = entries.map(([, s]) => _cstr(s?.spr_name)).filter(Boolean);
+  if (!names.length) {
+    return;
+  }
+  let headers = {};
+  try {
+    headers = await gsmSprHeaders(names);
+  } catch (e) {
+    console.warn("syncSessionSprDocstatuses", e);
+    return;
+  }
+  const next = { ...sessionSprs.value };
+  let changed = false;
+  const forceNext = { ...forceNewSprByPp.value };
+  for (const [ppId, s] of entries) {
+    const sprName = _cstr(s?.spr_name);
+    if (!sprName) {
+      continue;
+    }
+    const h = headers[sprName];
+    if (!h) {
+      continue;
+    }
+    const ds = cint(h.docstatus);
+    const submitted = ds === 1;
+    if (cint(s.docstatus) !== ds || !!s.submitted !== submitted) {
+      next[ppId] = { ...s, pp_id: ppId, spr_name: sprName, docstatus: ds, submitted };
+      changed = true;
+    }
+    if (!submitted) {
+      delete forceNext[ppId];
+    } else if (ppHasRemainingQuota(ppId)) {
+      // Partial submit — next shift / continue shafts needs a new draft SPR.
+      forceNext[ppId] = true;
+    }
+  }
+  if (changed) {
+    sessionSprs.value = next;
+  }
+  forceNewSprByPp.value = forceNext;
 }
 
 async function gsmSprHeaders(sprNames) {
@@ -2426,6 +2708,72 @@ function draftSprNameForPp(ppId) {
   return row.spr_name;
 }
 
+/** True when this PP still has shafts/rolls (or day rem) left after a partial submit. */
+function ppHasRemainingQuota(ppId) {
+  if (!ppId) {
+    return false;
+  }
+  const chart = ppChartMetaForPp(ppId);
+  if (chart?.wo_terminal) {
+    return false;
+  }
+  let sawJob = false;
+  for (const raw of jobBoardJobs.value || []) {
+    if (raw.pp_id !== ppId) {
+      continue;
+    }
+    sawJob = true;
+    const j = withLocalPendingQuota(raw);
+    if (j.wo_terminal || j.quota_full) {
+      continue;
+    }
+    if (canJobAddOneMoreRoll(j) || cint(j.rem_shafts) > 0 || cint(j.rem_rolls) > 0) {
+      return true;
+    }
+    if (cint(j.max_rolls) <= 0) {
+      return true;
+    }
+  }
+  for (const group of jobOrderGroups.value || []) {
+    for (const job of group.jobs || []) {
+      if ((job.pp_id || job.ppId) !== ppId) {
+        continue;
+      }
+      sawJob = true;
+      if (job.wo_terminal || job.quota_full) {
+        continue;
+      }
+      if (cint(job.rem_shafts) > 0 || cint(job.rem_rolls) > 0) {
+        return true;
+      }
+      if (sprFlt(job.job_remaining_kg) > 0 || sprFlt(job.dayRemKg) > 0) {
+        return true;
+      }
+      if (job.can_add_roll !== false && cint(job.max_rolls) <= 0) {
+        return true;
+      }
+    }
+  }
+  if (sawJob) {
+    return false;
+  }
+  // Process boards without shaft quotas: allow continue when order is still selected.
+  return selectedEntries.value.some((e) => e.ppId === ppId);
+}
+
+function flagForceNewSprForPartialSubmit(ppId) {
+  if (!ppId || !sessionSprIsSubmitted(ppId) || draftSprNameForPp(ppId)) {
+    return false;
+  }
+  if (!ppHasRemainingQuota(ppId)) {
+    return false;
+  }
+  if (!forceNewSprByPp.value[ppId]) {
+    forceNewSprByPp.value = { ...forceNewSprByPp.value, [ppId]: true };
+  }
+  return true;
+}
+
 function ppNeedsNewSpr(ppId) {
   if (!ppId) {
     return false;
@@ -2433,11 +2781,23 @@ function ppNeedsNewSpr(ppId) {
   if (forceNewSprByPp.value[ppId]) {
     return true;
   }
-  return !draftSprNameForPp(ppId);
+  if (draftSprNameForPp(ppId)) {
+    return false;
+  }
+  // Partial submit with remaining shafts/rolls → Create New SPR for this shift.
+  if (sessionSprIsSubmitted(ppId)) {
+    return ppHasRemainingQuota(ppId);
+  }
+  return true;
 }
 
 function rollBatchSuffix(batchNo) {
-  const parts = String(batchNo || "").split("/");
+  const s = String(batchNo || "").trim();
+  // Only real roll batches (.../N). Never treat -BN bundle batches as roll serials.
+  if (/-B\d+\s*$/i.test(s)) {
+    return 0;
+  }
+  const parts = s.split("/");
   if (parts.length < 2) {
     return 0;
   }
@@ -2445,18 +2805,59 @@ function rollBatchSuffix(batchNo) {
   return Number.isFinite(n) ? n : 0;
 }
 
-function lifoSortKey(row) {
-  // Highest serial stays at the top, serial 1 at the bottom.
-  // Batch suffix is the serial. Do not mix it with creation_seq or the
-  // numbers jump out of order (1, 4, 2, 3).
-  const batchSeq = rollBatchSuffix(row?.batch_no);
-  if (batchSeq > 0) {
-    return batchSeq;
+/** Child roll serials packed into a bundle (e.g. 27,28,29 — the gap under #30). */
+function bundleChildRollSerials(row) {
+  const nums = [];
+  for (const bn of row?.child_roll_batches || []) {
+    const n = rollBatchSuffix(bn);
+    if (n > 0) {
+      nums.push(n);
+    }
+  }
+  const rn = String(row?.roll_numbers || "");
+  for (const m of rn.matchAll(/\d+/g)) {
+    const n = parseInt(m[0], 10);
+    if (Number.isFinite(n) && n > 0) {
+      nums.push(n);
+    }
+  }
+  return [...new Set(nums)].sort((a, b) => a - b);
+}
+
+function bundlePackSerial(row) {
+  const nums = bundleChildRollSerials(row);
+  if (!nums.length) {
+    return 0;
+  }
+  // Highest child roll = LIFO slot (27–29 → 29 sits under 30, above 26).
+  return nums[nums.length - 1];
+}
+
+function syncBundleCreationSeqFromChildren(row) {
+  if (!row?.is_bundle_row) {
+    return cint(row?.creation_seq);
+  }
+  const pack = bundlePackSerial(row);
+  if (pack > 0) {
+    row.creation_seq = pack;
+    return pack;
   }
   return cint(row?.creation_seq);
 }
 
-/** LIFO: newest roll first (last entry on top). */
+function lifoSortKey(row) {
+  // Bundles use packed child roll serials (27–29), not a boosted nextCreationSeq (34).
+  if (row?.is_bundle_row || row?.bundle_pending) {
+    const pack = syncBundleCreationSeqFromChildren(row);
+    if (pack > 0) {
+      return pack;
+    }
+    return cint(row?.creation_seq);
+  }
+  return Math.max(rollBatchSuffix(row?.batch_no), cint(row?.creation_seq));
+}
+
+/** LIFO: newest row first — bundles sit in their child-roll slot (e.g. 29 between 30 and 26). */
 function sortRollLinesLifo(rows) {
   return [...rows].sort((a, b) => {
     const keyA = lifoSortKey(a);
@@ -2469,21 +2870,32 @@ function sortRollLinesLifo(rows) {
 }
 
 function rollDisplayIndex(row, idx, total) {
-  const batchSeq = rollBatchSuffix(row?.batch_no);
-  if (batchSeq > 0) {
-    return batchSeq;
+  if (row?.is_bundle_row || row?.bundle_pending) {
+    const nums = bundleChildRollSerials(row);
+    if (nums.length > 1) {
+      return `${nums[0]}-${nums[nums.length - 1]}`;
+    }
+    if (nums.length === 1) {
+      return nums[0];
+    }
   }
-  const seq = cint(row?.creation_seq);
-  if (seq > 0) {
-    return seq;
+  const key = lifoSortKey(row);
+  if (key > 0) {
+    return key;
   }
   return Math.max(1, (total || 0) - idx);
 }
 
 function syncCreationSeqFromGrid() {
-  let maxSeq = cint(creationSeq.value);
+  // Recompute from live grid only — never keep a stale high after mid-row delete
+  // (that used to skip serials: delete #11 → next became #12 with 11 missing).
+  let maxSeq = 0;
   for (const row of rollLines.value) {
-    maxSeq = Math.max(maxSeq, cint(row?.creation_seq), rollBatchSuffix(row?.batch_no));
+    if (row?.is_bundle_row) {
+      maxSeq = Math.max(maxSeq, syncBundleCreationSeqFromChildren(row), bundlePackSerial(row));
+    } else {
+      maxSeq = Math.max(maxSeq, cint(row?.creation_seq), rollBatchSuffix(row?.batch_no));
+    }
   }
   creationSeq.value = maxSeq;
 }
@@ -2546,7 +2958,7 @@ function rowsOnJobShaft(job, shaftNo) {
   const jid = String(job.job_id || "");
   const shaft = cint(shaftNo);
   return rollLines.value.filter((row) => {
-    if (row.is_bundle_row || row.is_mix_roll_row || row.is_wasted) {
+    if (row.is_mix_roll_row || row.is_wasted) {
       return false;
     }
     if (row.pp_id !== job.pp_id || String(row.job_id || row.job || "") !== jid) {
@@ -2556,10 +2968,40 @@ function rowsOnJobShaft(job, shaftNo) {
   });
 }
 
+/** Expand grid rows (incl. bundle packs) into one width token per physical roll. */
+function shaftWidthTokensFromRows(rows) {
+  const tokens = [];
+  for (const row of rows || []) {
+    if (!row || row.is_wasted || row.is_mix_roll_row) {
+      continue;
+    }
+    if (row.is_bundle_row) {
+      const w = sprFlt(row.segment_width || row.width_inch);
+      const n = Math.max(1, cint(row.pack_count || 0));
+      if (w <= 0) {
+        continue;
+      }
+      for (let i = 0; i < n; i += 1) {
+        tokens.push(w);
+      }
+      continue;
+    }
+    const w = sprFlt(row.width_inch);
+    if (w > 0) {
+      tokens.push(w);
+    }
+  }
+  return tokens;
+}
+
 function unmatchedShaftWidths(widths, existingRows) {
+  return unmatchedShaftWidthsFromTokens(widths, shaftWidthTokensFromRows(existingRows));
+}
+
+function unmatchedShaftWidthsFromTokens(widths, tokens) {
   const remaining = (widths || []).map((w) => sprFlt(w)).filter((w) => w > 0);
-  for (const row of existingRows || []) {
-    const idx = remaining.findIndex((w) => Math.abs(w - sprFlt(row.width_inch)) < 0.05);
+  for (const tw of tokens || []) {
+    const idx = remaining.findIndex((w) => Math.abs(w - sprFlt(tw)) < 0.05);
     if (idx >= 0) {
       remaining.splice(idx, 1);
     }
@@ -2567,43 +3009,209 @@ function unmatchedShaftWidths(widths, existingRows) {
   return remaining;
 }
 
-/** Finish the open shaft before starting another. A 59+59 shaft with one row left adds that one width. */
+function jobShaftRowsIncludingBundles(job) {
+  if (!job) {
+    return [];
+  }
+  const jid = String(job.job_id || "");
+  return rollLines.value.filter((row) => {
+    if (row.is_mix_roll_row || row.is_wasted) {
+      return false;
+    }
+    return row.pp_id === job.pp_id && String(row.job_id || row.job || "") === jid;
+  });
+}
+
+function effectiveJobShaftRollCount(job) {
+  return shaftWidthTokensFromRows(jobShaftRowsIncludingBundles(job)).length;
+}
+
+/**
+ * Narrow pack strip width that should be entered via Bundle Packaging
+ * (e.g. nine 2" in 48+2×9+48). Must be a *small* width that dominates the
+ * shaft (≥3 and ≥ half the pattern). Normal fabric repeats like 34+34+34+24
+ * must NOT force Bundle Packaging — those use Add Roll Row.
+ */
+const BUNDLE_PACK_MAX_INCH = 12;
+
+function bundleCandidateWidth(widths) {
+  const counts = new Map();
+  for (const w of widths || []) {
+    const key = String(sprFlt(w));
+    if (sprFlt(w) <= 0) {
+      continue;
+    }
+    counts.set(key, (counts.get(key) || 0) + 1);
+  }
+  const ranked = [...counts.entries()].sort((a, b) => b[1] - a[1]);
+  if (!ranked.length) {
+    return null;
+  }
+  const [key, n] = ranked[0];
+  const wInch = sprFlt(key);
+  // Only narrow strips (≤12") are pack candidates — not 24"/34"/48" fabric rolls.
+  if (wInch > BUNDLE_PACK_MAX_INCH) {
+    return null;
+  }
+  const total = [...counts.values()].reduce((s, v) => s + v, 0);
+  if (n >= 3 && n >= Math.ceil(total / 2)) {
+    return wInch;
+  }
+  return null;
+}
+
+/** Individual Add Roll widths only — skip the dominant pack width (use Bundle Packaging for those). */
+function individualShaftAddWidths(widths) {
+  const list = (widths || []).map((w) => sprFlt(w)).filter((w) => w > 0);
+  const skip = bundleCandidateWidth(list);
+  if (skip == null) {
+    return list;
+  }
+  return list.filter((w) => Math.abs(w - skip) >= 0.05);
+}
+
+/**
+ * After operators enter all pack strips via Bundle Packaging (e.g. 7×6"),
+ * compute leftover direct fabric widths still owed (e.g. 82" per shaft).
+ * Uses token counts so missing custom_no_of_shaft on bundle rows cannot hide the 82".
+ */
+function missingDirectWidthAdds(job, shaftWidths) {
+  const widths = (shaftWidths || []).map((w) => sprFlt(w)).filter((w) => w > 0);
+  if (!widths.length) {
+    return [];
+  }
+  const packW = bundleCandidateWidth(widths);
+  const directs = individualShaftAddWidths(widths);
+  if (!directs.length) {
+    return [];
+  }
+  const tokens = shaftWidthTokensFromRows(jobShaftRowsIncludingBundles(job));
+  const packsPerShaft =
+    packW == null ? 0 : widths.filter((w) => Math.abs(w - packW) < 0.05).length;
+  const packTokens =
+    packW == null ? 0 : tokens.filter((t) => Math.abs(t - packW) < 0.05).length;
+  const fullPackShafts = packsPerShaft > 0 ? Math.floor(packTokens / packsPerShaft) : 0;
+  const partialPack = packsPerShaft > 0 && packTokens % packsPerShaft > 0 ? 1 : 0;
+  // Also count shafts implied by any existing direct rows / open rem tokens.
+  const perShaft = Math.max(1, widths.length);
+  const shaftsFromTokens = tokens.length ? Math.ceil(tokens.length / perShaft) : 0;
+  const shaftsStarted = Math.max(fullPackShafts + partialPack, shaftsFromTokens, 1);
+  const maxShafts = Math.max(1, cint(job?.max_shafts) || shaftsStarted);
+  const targetShafts = Math.min(maxShafts, Math.max(fullPackShafts + partialPack, shaftsStarted));
+
+  const adds = [];
+  const directUniques = [];
+  for (const w of directs) {
+    if (!directUniques.some((x) => Math.abs(x - w) < 0.05)) {
+      directUniques.push(w);
+    }
+  }
+  for (const dw of directUniques) {
+    const needPerShaft = widths.filter((w) => Math.abs(w - dw) < 0.05).length;
+    const have = tokens.filter((t) => Math.abs(t - dw) < 0.05).length;
+    const need = Math.max(0, targetShafts * needPerShaft - have);
+    for (let i = 0; i < need; i += 1) {
+      adds.push(dw);
+    }
+  }
+  return adds;
+}
+
+/** Finish the open shaft before starting another. A 59+59 shaft with one row left adds that one width.
+ *  Bundle packaging rows count as pack_count widths so a packed 9×2" shaft is not treated as incomplete.
+ *  Add Roll only creates direct widths (e.g. 48"); pack widths are filled via Bundle Packaging. */
 function nextShaftAddPlan(job, shaftWidths) {
   const widths = (shaftWidths || []).map((w) => sprFlt(w)).filter((w) => w > 0);
   const perShaft = Math.max(1, widths.length);
-  const jobRows = gridQuotaRollRowsForJob(job?.pp_id, job?.job_id);
-  const remainder = jobRows.length % perShaft;
-  if (remainder > 0) {
-    const openRows = jobRows.slice(0, remainder);
-    const missing = unmatchedShaftWidths(widths, openRows);
-    const shaftNo =
-      cint(openRows.find((row) => cint(row.custom_no_of_shaft) > 0)?.custom_no_of_shaft) ||
-      currentShaftNoForJob(job);
+  const jobRows = jobShaftRowsIncludingBundles(job);
+  const shaftNos = [
+    ...new Set(
+      jobRows
+        .map((row) => cint(row.custom_no_of_shaft || row.no_of_shaft || 0))
+        .filter((n) => n > 0)
+    ),
+  ].sort((a, b) => a - b);
+
+  const planForMissing = (shaftNo, missing) => {
+    const direct = individualShaftAddWidths(missing);
+    if (direct.length) {
+      return { shaftNo, widths: direct, bundleOnly: false };
+    }
     if (missing.length) {
-      return { shaftNo, widths: missing };
+      return { shaftNo, widths: [], bundleOnly: true, bundleWidth: bundleCandidateWidth(widths) };
     }
-  }
-  const shaftNo = cint(jobRows[0]?.custom_no_of_shaft);
-  if (shaftNo > 0) {
+    return null;
+  };
+
+  // Prefer completing an explicitly numbered shaft that is still missing widths
+  // (bundle packs expand to their child count when matching).
+  for (const shaftNo of shaftNos) {
     const missing = unmatchedShaftWidths(widths, rowsOnJobShaft(job, shaftNo));
-    if (missing.length && missing.length < widths.length) {
-      return { shaftNo, widths: missing };
+    const plan = planForMissing(shaftNo, missing);
+    if (plan && plan.widths && plan.widths.length) {
+      return plan;
     }
   }
-  return { shaftNo: currentShaftNoForJob(job), widths };
+
+  const tokens = shaftWidthTokensFromRows(jobRows);
+  const rem = tokens.length % perShaft;
+  if (rem > 0) {
+    const openTokens = tokens.slice(tokens.length - rem);
+    const missing = unmatchedShaftWidthsFromTokens(widths, openTokens);
+    const shaftNo =
+      cint(jobRows[jobRows.length - 1]?.custom_no_of_shaft) ||
+      Math.floor(tokens.length / perShaft) + 1;
+    const plan = planForMissing(shaftNo, missing);
+    if (plan && plan.widths && plan.widths.length) {
+      return plan;
+    }
+  }
+
+  // Fallback: packs already entered (possibly without shaft nos) but leftover
+  // direct width (82"/48"/…) still owed — Add Roll must create those.
+  const owedDirect = missingDirectWidthAdds(job, widths);
+  if (owedDirect.length) {
+    const shaftNo =
+      cint(jobRows[jobRows.length - 1]?.custom_no_of_shaft) ||
+      currentShaftNoForJob(job) ||
+      1;
+    // One click = one direct roll (operator fills diameter/bay), not a flood.
+    return { shaftNo, widths: [owedDirect[0]], bundleOnly: false };
+  }
+
+  // New shaft: only spawn direct widths (48"); leave pack width for Bundle Packaging.
+  const shaftNo = currentShaftNoForJob(job);
+  const direct = individualShaftAddWidths(widths);
+  if (direct.length) {
+    return { shaftNo, widths: direct, bundleOnly: false };
+  }
+  // Still only pack strips left on an open shaft.
+  for (const shaftNo2 of shaftNos) {
+    const missing = unmatchedShaftWidths(widths, rowsOnJobShaft(job, shaftNo2));
+    const plan = planForMissing(shaftNo2, missing);
+    if (plan) {
+      return plan;
+    }
+  }
+  return { shaftNo, widths: [], bundleOnly: !!bundleCandidateWidth(widths), bundleWidth: bundleCandidateWidth(widths) };
 }
 
 function currentShaftNoForJob(job) {
   if (!job) {
     return 1;
   }
-  const rollIndex = gridRollCountForJob(job.pp_id, job.job_id);
+  const rollIndex = effectiveJobShaftRollCount(job);
   return sprShaftNoForRollIndex(
     rollIndex,
     Math.max(1, cint(job.max_shafts)),
-    Math.max(1, cint(job.rolls_per_shaft) || 1),
+    Math.max(1, cint(job.rolls_per_shaft) || perShaftFallback(job)),
     1
   );
+}
+
+function perShaftFallback(job) {
+  const fromLabel = shaftWidthsForJob(job).length;
+  return Math.max(1, cint(job.rolls_per_shaft) || fromLabel || 1);
 }
 
 function gridRollCountForJob(ppId, jobId) {
@@ -2780,6 +3388,8 @@ function clearGsmUnitContextState() {
   selectionLocked.value = false;
   shiftResumeBanner.value = "";
   bayOptions.value = [];
+  boraOptions.value = [];
+  polybagSizeOptions.value = [];
   if (!shiftOpened.value) {
     clearGsmMixState();
     rollLines.value = [];
@@ -2907,13 +3517,18 @@ const showAddMixRollDialog = ref(false);
 const addMixRollBusy = ref(false);
 const addMixRollMaxShaft = ref(0);
 const addMixRollExtraColors = ref([]);
+const addMixRollShaftError = ref("");
+const addMixColor1El = ref(null);
+const addMixColor2El = ref(null);
+let addMixColor1Ctrl = null;
+let addMixColor2Ctrl = null;
 const addMixRollForm = ref({
   unit: "",
   color1: "",
   color2: "",
   mixName: "",
-  quality: "Virgin Mix",
-  clType: "Color Mix",
+  quality: "VIRGIN MIX",
+  clType: "MB - Color Mix",
   gsm: "",
   shaft: "",
   noOfShaft: 1,
@@ -2954,9 +3569,8 @@ const gsmReopenReasons = [
   "Other",
 ];
 const showShiftReminder = ref(false);
-let shiftReminderTimer = null;
 let shiftReminderInterval = null;
-let shiftReminderDismissedAt = 0;
+let shiftReminderDismissedSlot = null;
 
 const showShaftDetailsDialog = ref(false);
 const shaftDetailsLoading = ref(false);
@@ -3013,11 +3627,51 @@ function sessionPlannedDates() {
   return [...dates];
 }
 
+function enrichPrintingDesignFromRow(d) {
+  let designCode = _cstr(d.design_code || d.custom_design_code || "").trim();
+  let designName = _cstr(d.design_name || d.custom_design_name || "").trim();
+  const ic = _cstr(d.itemCode || d.item_code || "").trim();
+  if (!designCode && ic) {
+    const m105 = ic.match(/^([A-Za-z0-9]+)-105/i);
+    const m106 = ic.match(/^([A-Za-z0-9]+)-106/i);
+    if (m105) {
+      designCode = m105[1];
+    } else if (m106) {
+      designCode = m106[1];
+    }
+  }
+  const desc = _cstr(d.description || d.item_name || "").trim();
+  if (!designName && desc) {
+    // "111 - MANNAN - NON WOVEN FLEXO…"
+    const parts = desc.split(" - ").map((p) => p.trim()).filter(Boolean);
+    if (parts.length >= 2 && (!designCode || parts[0].toUpperCase() === designCode.toUpperCase())) {
+      if (!designCode) {
+        designCode = parts[0];
+      }
+      // Name is the token after design code when it is not a process/quality phrase.
+      const maybeName = parts[1];
+      if (maybeName && !/^(NON\s+WOVEN|FABRIC|PREMIUM|CLASSIC|\d+\s*GSM)/i.test(maybeName)) {
+        designName = maybeName;
+      }
+    }
+  }
+  return { designCode, designName };
+}
+
 function normalizeChartRow(d) {
+  const party =
+    d.order_code || d.partyCode || d.party_code || d.custom_party_code || d.custom_order_code || "";
+  const design = enrichPrintingDesignFromRow(d);
   return {
     ...d,
     plannedDate: d.plannedDate || d.planned_date || "",
-    partyCode: d.partyCode || d.party_code || "",
+    partyCode: party,
+    party_code: party,
+    order_code: d.order_code || party,
+    design_code: d.design_code || design.designCode || "",
+    design_name: d.design_name || design.designName || "",
+    custom_design_code: d.custom_design_code || d.design_code || design.designCode || "",
+    custom_design_name: d.custom_design_name || d.design_name || design.designName || "",
     customer_name: d.customer_name || d.party_name || d.customer || "",
     itemName: d.itemName || d.item_name || d.name,
     width_inch: sprFlt(d.width_inch || d.width),
@@ -3071,7 +3725,22 @@ function orderMetaForPp(ppId) {
     // Prefer planning/color-chart row for order-level; board job is per-job fallback.
     quality: row?.quality || boardJob?.quality || "",
     color: row?.color || row?.fabric_colour || boardJob?.color || "",
-    gsm: cint(row?.gsm) || cint(row?.fabric_gsm) || cint(row?.lam_gsm) || cint(boardJob?.gsm) || 0,
+    gsm: isLaminationMode.value
+      ? laminationTotalGsm(row) || cint(boardJob?.gsm) || 0
+      : cint(row?.gsm) || cint(row?.fabric_gsm) || cint(row?.lam_gsm) || cint(boardJob?.gsm) || 0,
+    fabricGsm: cint(row?.fabric_gsm || boardJob?.fabric_gsm) || 0,
+    lamGsm: cint(row?.lam_gsm || row?.lamination_gsm || boardJob?.lam_gsm) || 0,
+    boppGsm: cint(row?.bopp_gsm || boardJob?.bopp_gsm) || 0,
+    designCode: (() => {
+      const fromRow = _cstr(row?.design_code || row?.custom_design_code || "");
+      if (fromRow) return fromRow;
+      return enrichPrintingDesignFromRow(row || {}).designCode || "";
+    })(),
+    designName: (() => {
+      const fromRow = _cstr(row?.design_name || row?.custom_design_name || "");
+      if (fromRow) return fromRow;
+      return enrichPrintingDesignFromRow(row || {}).designName || "";
+    })(),
     planningLineId: row?.itemName || row?.name || "",
     width_inch: sprFlt(row?.width_inch || row?.width || boardJob?.width_inch || 0),
     lamination_process: row?.lamination_process || boardJob?.lamination_process || "",
@@ -3084,6 +3753,7 @@ function ppChartMetaForPp(ppId) {
   return {
     wo_terminal: !!(row?.wo_terminal === true || row?.wo_terminal === 1),
     spr_docstatus: Number(row?.spr_docstatus ?? 0),
+    spr_name: _cstr(row?.spr_name || ""),
     pp_docstatus: Number(row?.pp_docstatus ?? 1),
   };
 }
@@ -3354,7 +4024,8 @@ function enrichJobCard(job) {
     chip = "SPR Submitted";
     chipClass = "gpe-chip-submitted";
     tooltip = "Submitted for this session — select again to start a new SPR";
-  } else if (chartMeta.spr_docstatus === 1) {
+  } else if (chartMeta.spr_docstatus === 1 && chartMeta.spr_name) {
+    // Require a real SPR name for this PP — never inherit another unit's SPR.
     chip = "SPR Submitted";
     chipClass = "gpe-chip-submitted";
     tooltip = "Submitted SPR — more production allowed while WO is open";
@@ -3363,12 +4034,24 @@ function enrichJobCard(job) {
     chipClass = "gpe-chip-draft";
     tooltip = "Draft SPR exists for this run date and shift";
   }
+  const resolvedOrder =
+    [job.order_code, job.orderCode, meta.orderCode].find(
+      (c) => c && String(c) !== String(job.pp_id)
+    ) ||
+    job.order_code ||
+    job.orderCode ||
+    meta.orderCode ||
+    job.pp_id;
   return {
     ...job,
-    orderCode: meta.orderCode,
+    orderCode: resolvedOrder,
     partyName: meta.partyName,
     quality: job.quality || meta.quality || "",
     color: job.color || meta.color || "",
+    design_code: job.design_code || job.designCode || meta.designCode || "",
+    design_name: job.design_name || job.designName || meta.designName || "",
+    designCode: job.designCode || job.design_code || meta.designCode || "",
+    designName: job.designName || job.design_name || meta.designName || "",
     gsm: cint(job.gsm) || cint(meta.gsm) || 0,
     width_inch: sprFlt(job.width_inch || job.width || meta.width_inch || 0) || null,
     widthLabel:
@@ -3386,16 +4069,20 @@ function enrichJobCard(job) {
 function snapshotFromJob(job) {
   const meta = orderMetaForPp(job.pp_id);
   const widthInch = sprFlt(job.width_inch || job.width || meta.width_inch || 0);
-  const widthLabel =
-    widthInch > 0
+  const sheetSize = jobSheetSize(job);
+  const widthLabel = isSheetCuttingEntry.value
+    ? sheetSize ||
+      (widthInch > 0 ? String(widthInch) : job.combination_label || meta.combination_label || "")
+    : widthInch > 0
       ? String(widthInch)
       : job.combination_label || meta.combination_label || "";
-  const gsm =
-    cint(job.gsm) ||
-    cint(job.fabric_gsm) ||
-    cint(job.lam_gsm) ||
-    cint(meta.gsm) ||
-    0;
+  const gsm = isLaminationMode.value
+    ? laminationTotalGsm(job) || cint(meta.gsm) || 0
+    : cint(job.gsm) ||
+      cint(job.fabric_gsm) ||
+      cint(job.lam_gsm) ||
+      cint(meta.gsm) ||
+      0;
   return {
     key: entryKeyJob(job.pp_id, job.job_id),
     jobId: job.job_id,
@@ -3406,12 +4093,17 @@ function snapshotFromJob(job) {
     partyName: meta.partyName,
     quality: job.quality || meta.quality || "",
     color: job.color || meta.color || "",
+    designCode: job.design_code || job.designCode || meta.designCode || "",
+    designName: job.design_name || job.designName || meta.designName || "",
     gsm,
-    combination_label: isLaminationMode.value || isFlexoEntry.value
-      ? widthLabel || job.combination_label || ""
-      : job.combination_label || widthLabel,
+    combination_label: isSheetCuttingEntry.value
+      ? sheetSize || job.combination_label || widthLabel || ""
+      : isLaminationMode.value || isFlexoEntry.value
+        ? widthLabel || job.combination_label || ""
+        : job.combination_label || widthLabel,
     width_inch: widthInch || null,
     widthLabel,
+    sheet_size: sheetSize,
     max_shafts: job.max_shafts,
     max_rolls: job.max_rolls,
     is_manual: !!job.is_manual,
@@ -3736,6 +4428,20 @@ function formatKg(v) {
   return sprFormatKg(v);
 }
 
+/** Display-only Title Case (PREMIUM → Premium, BRIGHT RED → Bright Red). Does not mutate saved data. */
+function formatTitleCase(v) {
+  const s = String(v ?? "").trim();
+  if (!s || s === "—") {
+    return s;
+  }
+  return s.toLowerCase().replace(/\b([a-z])/g, (m) => m.toUpperCase());
+}
+
+/** @deprecated use formatTitleCase — kept for any leftover template refs */
+function formatColorDisplay(v) {
+  return formatTitleCase(v);
+}
+
 function formatMtrs(v) {
   const n = sprWholeMtrs(v);
   return n === "" ? "—" : String(n);
@@ -3757,13 +4463,215 @@ function formatCbm(v) {
   return n > 0 ? n.toFixed(4) : "—";
 }
 
+function coreOptionForRow(row) {
+  const key = _cstr(row?.custom_core_width_mm);
+  return (coreWidthOptions.value || []).find(
+    (o) =>
+      o.value === key ||
+      o.core_size === key ||
+      o.item_code === key ||
+      o.label === key
+  );
+}
+
+function coreTypesFor(row) {
+  return coreOptionForRow(row)?.types || [];
+}
+
+function selectedCoreType(row) {
+  const types = coreTypesFor(row);
+  const key = _cstr(row?.core_type || row?.custom_core_type);
+  return types.find((t) => t.value === key || t.label === key) || null;
+}
+
+function bindSavedCoreType(row) {
+  const picked = selectedCoreType(row);
+  if (!picked) {
+    return;
+  }
+  row.core_type = picked.value;
+  row.custom_core_type = picked.value;
+}
+
+function syncCoreTypeWeight(row) {
+  if (!row) {
+    return;
+  }
+  const picked = selectedCoreType(row);
+  if (picked) {
+    row.core_type = picked.value;
+    row.custom_core_type = picked.value;
+    row.core_base_weight_kgs = sprFlt(picked.base_weight_kgs);
+    row.core_item_code = picked.item_code || "";
+    return;
+  }
+  row.core_item_code = "";
+  row.core_base_weight_kgs = 0;
+}
+
+function onCoreWidthChange(row) {
+  if (row?.row_locked) {
+    return;
+  }
+  const types = coreTypesFor(row);
+  const key = _cstr(row.core_type || row.custom_core_type);
+  if (!types.some((t) => t.value === key || t.label === key)) {
+    row.core_type = "";
+    row.custom_core_type = "";
+  }
+  syncCoreTypeWeight(row);
+  onRowEdit(row);
+}
+
+function onCoreTypeChange(row) {
+  if (row?.row_locked) {
+    return;
+  }
+  row.custom_core_type = row.core_type || "";
+  syncCoreTypeWeight(row);
+  onRowEdit(row);
+}
+
 function coreBaseWeightForRow(row) {
-  return sprCoreBaseWeightKgs(row?.custom_core_width_mm, coreWidthOptions.value);
+  const picked = selectedCoreType(row);
+  if (!picked) {
+    return 0;
+  }
+  return sprFlt(picked.base_weight_kgs);
 }
 
 function coreBaseWeightDisplay(row) {
   const bw = coreBaseWeightForRow(row);
   return bw > 0 ? formatKg(bw) : "—";
+}
+
+function coreTypeLabel(row) {
+  const types = coreTypesFor(row);
+  const key = _cstr(row?.core_type || row?.custom_core_type);
+  const picked = types.find((t) => t.value === key || t.label === key);
+  if (picked?.label) {
+    return picked.label;
+  }
+  if (key.includes("|")) {
+    const parts = key.split("|");
+    return `${parts[0]} - ${(parts[1] || "").toUpperCase()}`;
+  }
+  return key || "—";
+}
+
+/** Prefer Core Size rows marked Is Insert Core; fall back to all widths. */
+const insertCoreWidthOptions = computed(() => {
+  const all = coreWidthOptions.value || [];
+  const marked = all.filter((o) => cint(o.is_insert_core));
+  return marked.length ? marked : all;
+});
+
+/** Show Width / Type / Base Wt columns only when at least one row has Insert Core checked. */
+const showInsertCoreDetailCols = computed(() =>
+  (rollLines.value || []).some((r) => cint(r?.custom_insert_core))
+);
+
+function insertCoreOptionForRow(row) {
+  const key = _cstr(row?.custom_insert_core_width_mm);
+  return (insertCoreWidthOptions.value || []).find(
+    (o) =>
+      o.value === key ||
+      o.core_size === key ||
+      o.item_code === key ||
+      o.label === key
+  );
+}
+
+function insertCoreTypesFor(row) {
+  return insertCoreOptionForRow(row)?.types || [];
+}
+
+function selectedInsertCoreType(row) {
+  const types = insertCoreTypesFor(row);
+  const key = _cstr(row?.insert_core_type || row?.custom_insert_core_type);
+  return types.find((t) => t.value === key || t.label === key) || null;
+}
+
+function syncInsertCoreTypeWeight(row) {
+  if (!row) {
+    return;
+  }
+  const picked = selectedInsertCoreType(row);
+  if (picked) {
+    row.insert_core_type = picked.value;
+    row.custom_insert_core_type = picked.value;
+    row.custom_insert_core_base_weight_kgs = sprFlt(picked.base_weight_kgs);
+    return;
+  }
+  row.custom_insert_core_base_weight_kgs = 0;
+}
+
+function onInsertCoreCheck(row, evt) {
+  if (row?.row_locked) {
+    return;
+  }
+  const on = !!(evt?.target?.checked);
+  row.custom_insert_core = on ? 1 : 0;
+  if (!on) {
+    row.custom_insert_core_width_mm = "";
+    row.insert_core_type = "";
+    row.custom_insert_core_type = "";
+    row.custom_insert_core_base_weight_kgs = 0;
+  }
+  onRowEdit(row);
+}
+
+function onInsertCoreWidthChange(row) {
+  if (row?.row_locked) {
+    return;
+  }
+  const types = insertCoreTypesFor(row);
+  const key = _cstr(row.insert_core_type || row.custom_insert_core_type);
+  if (!types.some((t) => t.value === key || t.label === key)) {
+    row.insert_core_type = "";
+    row.custom_insert_core_type = "";
+  }
+  syncInsertCoreTypeWeight(row);
+  onRowEdit(row);
+}
+
+function onInsertCoreTypeChange(row) {
+  if (row?.row_locked) {
+    return;
+  }
+  row.custom_insert_core_type = row.insert_core_type || "";
+  syncInsertCoreTypeWeight(row);
+  // Ensure base wt is stamped even if type label/value mismatch on first paint
+  const bw = insertCoreBaseWeightForRow(row);
+  if (bw > 0) {
+    row.custom_insert_core_base_weight_kgs = bw;
+  }
+  onRowEdit(row);
+}
+
+function insertCoreBaseWeightForRow(row) {
+  if (!cint(row?.custom_insert_core)) {
+    return 0;
+  }
+  const picked = selectedInsertCoreType(row);
+  if (picked) {
+    return sprFlt(picked.base_weight_kgs);
+  }
+  return sprFlt(row?.custom_insert_core_base_weight_kgs);
+}
+
+function insertCoreBaseWeightDisplay(row) {
+  const bw = insertCoreBaseWeightForRow(row);
+  return bw > 0 ? formatKg(bw) : "—";
+}
+
+function ppConsumptionFlagForRow(row, fieldname) {
+  const s = sessionSprs.value?.[row?.pp_id] || {};
+  return _cstr(s[fieldname] || row?.[fieldname] || "").trim();
+}
+
+function isYesConsumption(flag) {
+  return String(flag || "").trim().toLowerCase() === "yes";
 }
 
 function onPolybagInput(row) {
@@ -3772,6 +4680,19 @@ function onPolybagInput(row) {
   }
   applyRollRowRecalc(row);
   scheduleAutosave();
+}
+
+function onPolybagSizeChange(row) {
+  if (row.row_locked) {
+    return;
+  }
+  scheduleAutosave();
+}
+
+function onPolybagSizeSelectFocus() {
+  if (!polybagSizeOptions.value.length) {
+    void loadPolybagSizeOptions();
+  }
 }
 
 function isDraftSpr(item) {
@@ -4121,9 +5042,31 @@ const isSlittingEntry = computed(() => {
   return processScopeKey.value === "slitting_only" || BOARD_SLUG.value === "slitting-production-entry";
 });
 
+const isRewindingEntry = computed(() => {
+  return processScopeKey.value === "rewinding_only" || BOARD_SLUG.value === "rewinding-production-entry";
+});
+
 const isFlexoEntry = computed(() => {
   return processScopeKey.value === "printing_only" || BOARD_SLUG.value === "flexo-printing-production-entry";
 });
+
+const isSheetCuttingEntry = computed(() => {
+  return (
+    processScopeKey.value === "sheet_cutting_only" ||
+    BOARD_SLUG.value === "sheet-cutting-production-entry"
+  );
+});
+
+/** Order cards from PP chart rows (no fabric shaft-job board). */
+const usesOrderCardSidebar = computed(
+  () =>
+    !!(
+      isLaminationMode.value ||
+      isSlittingEntry.value ||
+      isFlexoEntry.value ||
+      isSheetCuttingEntry.value
+    )
+);
 
 /** Fabric GSM keeps shaft/combination cards. Every other process shows quality, colour, GSM, and width. */
 const isFabricEntry = computed(() => {
@@ -4136,6 +5079,62 @@ const isFabricEntry = computed(() => {
 
 const showSpecCard = computed(() => !isFabricEntry.value);
 
+function laminationTotalGsm(row) {
+  if (!row) return 0;
+  const fabric = cint(row.fabric_gsm) || 0;
+  const bopp = cint(row.bopp_gsm) || 0;
+  const lam = cint(row.lam_gsm) || cint(row.lamination_gsm) || 0;
+  const rowGsm = cint(row.gsm) || 0;
+  const parts = fabric + bopp + lam;
+  if (rowGsm > 0 && rowGsm !== fabric) return rowGsm;
+  if (parts > 0) return parts;
+  return rowGsm || fabric || lam;
+}
+
+/** Fabric / lam / BOPP for lamination stickers — chart/job first, then derive fabric from total. */
+function resolveLaminationGsmParts(row) {
+  const meta = row?.pp_id ? orderMetaForPp(row.pp_id) : {};
+  const boardJob = row?.pp_id
+    ? jobBoardJobs.value.find((j) => j.pp_id === row.pp_id && String(j.job_id) === String(row.job_id || row.job || "1")) ||
+      jobBoardJobs.value.find((j) => j.pp_id === row.pp_id)
+    : null;
+  const chart =
+    (row?.pp_id &&
+      (filteredPpSubmittedRows.value.find((r) => r.pp_id === row.pp_id) ||
+        ppSubmittedRows.value.find((r) => r.pp_id === row.pp_id))) ||
+    null;
+  let fabric =
+    cint(row?.fabric_gsm || row?.custom_fabric_gsm) ||
+    cint(boardJob?.fabric_gsm) ||
+    cint(chart?.fabric_gsm) ||
+    cint(meta.fabricGsm) ||
+    0;
+  let lam =
+    cint(row?.lam_gsm || row?.custom_lam_gsm || row?.lamination_gsm) ||
+    cint(boardJob?.lam_gsm) ||
+    cint(chart?.lam_gsm || chart?.lamination_gsm) ||
+    cint(meta.lamGsm) ||
+    0;
+  let bopp =
+    cint(row?.bopp_gsm || row?.custom_bopp_gsm) ||
+    cint(boardJob?.bopp_gsm) ||
+    cint(chart?.bopp_gsm) ||
+    cint(meta.boppGsm) ||
+    0;
+  const total =
+    cint(row?.gsm) ||
+    laminationTotalGsm(row) ||
+    cint(boardJob?.gsm) ||
+    cint(chart?.gsm) ||
+    cint(meta.gsm) ||
+    0;
+  if (!fabric && total > 0 && lam > 0) {
+    const rem = total - lam - (bopp > 0 ? bopp : 0);
+    if (rem > 0) fabric = rem;
+  }
+  return { fabric_gsm: fabric, lam_gsm: lam, bopp_gsm: bopp, gsm: total };
+}
+
 function jobSpecWidth(job) {
   if (!job) return "";
   const w = sprFlt(job.width_inch || job.width || 0);
@@ -4143,6 +5142,17 @@ function jobSpecWidth(job) {
     return Math.abs(w - Math.round(w)) < 0.001 ? String(Math.round(w)) : String(Math.round(w * 1000) / 1000);
   }
   return String(job.widthLabel || "").replace(/"$/, "").trim();
+}
+
+function jobSheetSize(job) {
+  if (!job) return "";
+  return _cstr(
+    job.sheet_size ||
+      job.sheet_cutting_size ||
+      job.custom_sheet_cutting_size ||
+      job.sheet_size_inches ||
+      ""
+  ).trim();
 }
 
 const freezeGsmUnit = computed(() => isBoardActionFrozen(gsmBoardAccess.value, "gsm_unit"));
@@ -4164,21 +5174,44 @@ const jobOrderGroups = computed(() => {
   const map = new Map();
   const allowedPpIds = sidebarAllowedPpIds.value;
 
-  // Lamination, slitting, and flexo: order cards (quality, colour, GSM, width), not fabric shaft combinations.
+  // Lamination, slitting, flexo, sheet cutting: order cards from PP chart rows
+  // (quality, colour, GSM, width) — not fabric shaft combinations.
   // Flexo is process 105 only. Laminated printing (106) stays off this page.
-  if (isLaminationMode.value || isSlittingEntry.value || isFlexoEntry.value) {
+  // Sheet cutting uses Bundle Calculation on the PP, so the shaft job board is empty.
+  if (usesOrderCardSidebar.value) {
     for (const row of ppSubmittedRows.value) {
       if (!row.pp_id || (allowedPpIds.size && !allowedPpIds.has(row.pp_id))) {
         continue;
       }
-      const orderCode = row.order_code || row.party_code || row.pp_id;
+      const orderCode =
+        row.order_code ||
+        row.party_code ||
+        row.partyCode ||
+        resolveOrderCodeForPp(row.pp_id) ||
+        row.pp_id;
       const key = `${orderCode}::${row.pp_id}`;
       const dayStats = orderDayStatsForPp(row.pp_id);
       const widthInch = sprFlt(row.width_inch || row.width || row.slitting_size || 0);
-      const widthLabel =
-        widthInch > 0 ? String(widthInch) : _cstr(row.combination || "").trim();
-      const gsm =
-        cint(row.gsm) || cint(row.fabric_gsm) || cint(row.lam_gsm) || 0;
+      const sheetSize = _cstr(
+        row.sheet_size ||
+          row.sheet_cutting_size ||
+          row.custom_sheet_cutting_size ||
+          row.sheet_size_inches ||
+          row.custom_size_in_inch ||
+          row.custom_size_in_mm ||
+          ""
+      ).trim();
+      // Sheet cutting: show sheet size on the card. Other processes keep roll width.
+      const widthLabel = isSheetCuttingEntry.value
+        ? sheetSize || (widthInch > 0 ? String(widthInch) : _cstr(row.combination || "").trim())
+        : widthInch > 0
+          ? String(widthInch)
+          : sheetSize || _cstr(row.combination || "").trim();
+      const gsm = isLaminationMode.value
+        ? laminationTotalGsm(row)
+        : cint(row.gsm) || cint(row.fabric_gsm) || cint(row.lam_gsm) || 0;
+      const designCode = _cstr(row.design_code || row.custom_design_code || "");
+      const designName = _cstr(row.design_name || row.custom_design_name || "");
       const lamProc = _cstr(row.lamination_process || "").trim();
       // Skip any non-lamination / fabric-only chart leftovers
       if (isFlexoEntry.value && !isFlexoPrintingItem(row)) {
@@ -4194,6 +5227,8 @@ const jobOrderGroups = computed(() => {
         ppId: row.pp_id,
         quality: row.quality || "",
         color: row.color || "",
+        designCode,
+        designName,
         laminationProcess: lamProc,
         isTrial: false,
         dayTargetKg: dayStats.dayTargetKg || sprFlt(row.qty) || sprFlt(row.target_kg),
@@ -4208,13 +5243,17 @@ const jobOrderGroups = computed(() => {
             job_key: `${row.pp_id}::1`,
             order_code: orderCode,
             gsm,
-            fabric_gsm: cint(row.fabric_gsm) || gsm,
-            lam_gsm: cint(row.lam_gsm) || 0,
+            fabric_gsm: cint(row.fabric_gsm) || 0,
+            lam_gsm: cint(row.lam_gsm) || cint(row.lamination_gsm) || 0,
+            bopp_gsm: cint(row.bopp_gsm) || 0,
+            design_code: designCode,
+            design_name: designName,
             quality: row.quality || "",
             color: row.color || "",
             combination_label: widthLabel,
             width_inch: widthInch || null,
             widthLabel,
+            sheet_size: sheetSize,
             planning_line_id: row.itemName || row.name || "",
             itemName: row.itemName || row.name || "",
             lamination_process: lamProc,
@@ -4232,11 +5271,13 @@ const jobOrderGroups = computed(() => {
               dayStats.dayRemKg ||
               sprFlt(row.remaining_kg) ||
               Math.max(0, sprFlt(row.qty || row.target_kg) - sprFlt(row.actual_production_weight_kgs)),
-            tooltip: isSlittingEntry.value
-              ? "Slitting order — select, create SPR, then add a bundle"
-              : isFlexoEntry.value
-                ? "Flexo printing order — select, create SPR, then add roll rows"
-                : "Lamination FG order — select to create SPR",
+            tooltip: isSheetCuttingEntry.value
+              ? "Sheet cutting order — select, create SPR, then add roll rows"
+              : isSlittingEntry.value
+                ? "Slitting order — select, create SPR, then add a bundle"
+                : isFlexoEntry.value
+                  ? "Flexo printing order — select, create SPR, then add roll rows"
+                  : "Lamination FG order — select to create SPR",
           }),
         ],
       });
@@ -4514,6 +5555,26 @@ const needsCreateSprs = computed(() => {
   return ppIds.some((ppId) => ppNeedsNewSpr(ppId));
 });
 
+const needsNewSprAfterSubmit = computed(() => {
+  // Create New SPR when forced, or when prior SPR is submitted with rem shafts/rolls.
+  const ppIds = [...new Set(selectedEntries.value.map((e) => e.ppId).filter(Boolean))];
+  return ppIds.some(
+    (ppId) =>
+      !!forceNewSprByPp.value[ppId] ||
+      (sessionSprIsSubmitted(ppId) && !draftSprNameForPp(ppId) && ppHasRemainingQuota(ppId))
+  );
+});
+
+const createSprButtonLabel = computed(() => {
+  if (mixSprReady.value) {
+    return "Create SPR for new order";
+  }
+  if (needsNewSprAfterSubmit.value) {
+    return "Create New SPR";
+  }
+  return "Create SPR";
+});
+
 const allSprsCreated = computed(() => !needsCreateSprs.value);
 
 const mixSprReady = computed(() => !!(activeMixRoll.value?.spr_name));
@@ -4730,8 +5791,8 @@ const canAddRow = computed(() => {
   ) {
     return false;
   }
-  // Lamination adds output rolls. Slitting opens bundle packaging. Neither uses fabric shaft quota.
-  if (isLaminationMode.value || isSlittingEntry.value || isFlexoEntry.value) {
+  // Lamination / slitting / flexo / sheet cutting: order-card entry, not fabric shaft quota.
+  if (usesOrderCardSidebar.value) {
     return true;
   }
   return selectedEntries.value.some((entry) => {
@@ -4793,7 +5854,13 @@ const selectedSessionSprList = computed(() => {
 
 const sprCreatedForSession = computed(() => {
   if (activeMixRoll.value) return mixSprReady.value;
-  return selectedSessionSprList.value.length > 0;
+  // Draft SPR for a selected order → ready.
+  if (selectedSessionSprList.value.length > 0) return true;
+  // After partial/full submit, session may only have submitted SPRs. Treat those as
+  // "created" so Submit Entry is not blocked with "First click Create SPR".
+  const ppIds = [...new Set(selectedEntries.value.map((e) => e.ppId).filter(Boolean))];
+  if (!ppIds.length) return false;
+  return ppIds.every((ppId) => !!sessionSprRow(ppId)?.spr_name);
 });
 
 /** SPRs that will be submitted — at least one saved roll in the grid for that pp_id. */
@@ -4805,6 +5872,11 @@ function isReadyBundleRow(r) {
     r.batch_no &&
     (r.row_locked || r.row_ready_for_print)
   );
+}
+
+function _sessionSprLooksSubmitted(s) {
+  if (!s) return false;
+  return !!(s.submitted || cint(s.docstatus) === 1);
 }
 
 const submitSprList = computed(() => {
@@ -4823,7 +5895,10 @@ const submitSprList = computed(() => {
       ppWithRolls.add(r.pp_id);
     }
   }
-  return shiftSessionSprList.value.filter((s) => ppWithRolls.has(s.pp_id));
+  // Balance / draft SPRs only — never re-submit already submitted SPRs.
+  return shiftSessionSprList.value.filter(
+    (s) => ppWithRolls.has(s.pp_id) && !_sessionSprLooksSubmitted(s)
+  );
 });
 
 const mixSubmitSprList = computed(() => {
@@ -4836,11 +5911,19 @@ const mixSubmitSprList = computed(() => {
       pp_id: "",
       spr_name: row.spr_name,
       order_code: row.party_code || activeMixRoll.value?.label || "Mix Roll",
-      label_type: "Mix Roll",
+      label_type: "Default",
       is_mix_roll: 1,
     });
   }
-  return [...bySpr.values()];
+  // Drop mix SPRs already marked submitted in session / on the row.
+  return [...bySpr.values()].filter((s) => {
+    if (_sessionSprLooksSubmitted(s)) return false;
+    const name = _cstr(s.spr_name);
+    const sessHit = Object.values(sessionSprs.value || {}).find(
+      (x) => _cstr(x?.spr_name) === name
+    );
+    return !_sessionSprLooksSubmitted(sessHit);
+  });
 });
 
 const allSubmitSprList = computed(() => [...submitSprList.value, ...mixSubmitSprList.value]);
@@ -4896,6 +5979,12 @@ const shiftOpened = computed(() => {
 
 const shiftOpenedBy = computed(() => _cstr(shiftSession.value?.opened_by || ""));
 
+const shiftReminderTitle = computed(() => {
+  const unit = _cstr(shiftSession.value?.unit || headerUnit.value);
+  const shiftName = _cstr(shiftSession.value?.shift || shift.value);
+  return `Reminder: ${unit} - ${shiftName} closing`;
+});
+
 const showShiftOpeningPanel = computed(
   () => pageTab.value === "entry" && !!headerUnit.value && shiftSessionReady.value && !shiftOpened.value
 );
@@ -4918,14 +6007,16 @@ const canConfirmShiftOpen = computed(() => {
 });
 
 function isCompleteGsmRoll(r) {
-  return (
-    !!r &&
-    !r.is_bundle_row &&
-    !r.is_wasted &&
-    !!r.batch_no &&
-    sprFlt(r.produced_length_mtrs) > 0 &&
-    sprNormalizeGrossWeightInput(r.gross_weight) > 0
-  );
+  if (!r || r.is_bundle_row || r.is_wasted || !r.batch_no) {
+    return false;
+  }
+  if (!(sprNormalizeGrossWeightInput(r.gross_weight) > 0)) {
+    return false;
+  }
+  if (isSheetCuttingEntry.value) {
+    return sprFlt(r.custom_total_pcs) > 0 || sprFlt(r.custom_total_produced_sheets) > 0;
+  }
+  return sprFlt(r.produced_length_mtrs) > 0;
 }
 
 const fabricRollLines = computed(() => rollLines.value || []);
@@ -4939,16 +6030,16 @@ const submitIncompleteRolls = computed(() =>
 );
 
 const submitConfirmNetKg = computed(() =>
-  submitConfirmRolls.value.reduce((s, r) => s + sprFlt(r.net_weight), 0)
+  rollsPendingSubmit.value.reduce((s, r) => s + sprFlt(r.net_weight), 0)
 );
 
 const submitConfirmGrossKg = computed(() =>
-  submitConfirmRolls.value.reduce((s, r) => s + sprNormalizeGrossWeightInput(r.gross_weight), 0)
+  rollsPendingSubmit.value.reduce((s, r) => s + sprNormalizeGrossWeightInput(r.gross_weight), 0)
 );
 
 const submitOrderSummary = computed(() => {
   const byOrder = new Map();
-  for (const r of submitConfirmRolls.value) {
+  for (const r of rollsPendingSubmit.value) {
     const k = r.party_code || r.order_code || r.pp_id || "—";
     if (!byOrder.has(k)) {
       byOrder.set(k, { orderCode: k, produced: 0 });
@@ -5049,15 +6140,6 @@ async function loadMixRollCandidates(options = {}) {
   }
 }
 
-const addMixRollColorOptions = computed(() => {
-  const set = new Set(MIX_COLOR_OPTIONS);
-  for (const c of addMixRollExtraColors.value || []) {
-    const v = String(c || "").trim().toUpperCase();
-    if (v) set.add(v);
-  }
-  return Array.from(set).sort();
-});
-
 const addMixRollShaftHint = computed(() =>
   mixShaftHint(addMixRollForm.value.unit, addMixRollMaxShaft.value)
 );
@@ -5072,9 +6154,99 @@ const canSubmitAddMixRoll = computed(() => {
     f.quality &&
     f.clType &&
     Number(f.gsm) > 0 &&
-    String(f.shaft || "").trim()
+    isValidMixShaftDetails(f.shaft)
   );
 });
+
+function onAddMixNameInput(e) {
+  addMixRollForm.value.mixName = String(e?.target?.value || "").toUpperCase();
+}
+
+function onAddMixShaftInput(e) {
+  addMixRollForm.value.shaft = String(e?.target?.value || "");
+  const formatted = formatMixShaftDetails(addMixRollForm.value.shaft);
+  if (!addMixRollForm.value.shaft.trim()) {
+    addMixRollShaftError.value = "";
+  } else if (!formatted.ok) {
+    addMixRollShaftError.value = 'Use format like 32" + 32" + 32"';
+  } else if (formatted.value !== String(addMixRollForm.value.shaft).trim()) {
+    addMixRollShaftError.value = `Will save as ${formatted.value}`;
+  } else {
+    addMixRollShaftError.value = "";
+  }
+}
+
+function onAddMixShaftBlur() {
+  const formatted = formatMixShaftDetails(addMixRollForm.value.shaft);
+  if (formatted.ok) {
+    addMixRollForm.value.shaft = formatted.value;
+    addMixRollShaftError.value = "";
+  } else if (String(addMixRollForm.value.shaft || "").trim()) {
+    addMixRollShaftError.value = 'Use format like 32" + 32" + 32"';
+  } else {
+    addMixRollShaftError.value = "";
+  }
+}
+
+function destroyAddMixColourLinks() {
+  try {
+    if (addMixColor1Ctrl?.$wrapper) {
+      addMixColor1Ctrl.$wrapper.remove();
+    }
+  } catch (_e) {
+    /* ignore */
+  }
+  try {
+    if (addMixColor2Ctrl?.$wrapper) {
+      addMixColor2Ctrl.$wrapper.remove();
+    }
+  } catch (_e) {
+    /* ignore */
+  }
+  addMixColor1Ctrl = null;
+  addMixColor2Ctrl = null;
+  if (addMixColor1El.value) {
+    addMixColor1El.value.innerHTML = "";
+  }
+  if (addMixColor2El.value) {
+    addMixColor2El.value.innerHTML = "";
+  }
+}
+
+function mountAddMixColourLinks() {
+  destroyAddMixColourLinks();
+  if (!addMixColor1El.value || !addMixColor2El.value || typeof frappe === "undefined") {
+    return;
+  }
+  const make = (parent, key) => {
+    const ctrl = frappe.ui.form.make_control({
+      df: {
+        fieldtype: "Link",
+        options: "Colour Master",
+        fieldname: key,
+        placeholder: __("Select colour"),
+        only_select: 1,
+      },
+      parent,
+      render_input: true,
+      only_input: true,
+    });
+    if (addMixRollForm.value[key]) {
+      ctrl.set_value(addMixRollForm.value[key]);
+    }
+    const sync = async () => {
+      const raw = ctrl.get_value();
+      addMixRollForm.value[key] = await resolveColourMasterLabel(raw);
+      onAddMixRollColorChange();
+    };
+    ctrl.$input.on("awesomplete-selectcomplete change", () => {
+      void sync();
+    });
+    return ctrl;
+  };
+  addMixColor1Ctrl = make(addMixColor1El.value, "color1");
+  addMixColor2Ctrl = make(addMixColor2El.value, "color2");
+}
 
 function mixBrowseArgs() {
   return {
@@ -5092,8 +6264,8 @@ function emptyAddMixRollForm(unit) {
     color1: "",
     color2: "",
     mixName: "",
-    quality: "Virgin Mix",
-    clType: "Color Mix",
+    quality: "VIRGIN MIX",
+    clType: "MB - Color Mix",
     gsm: "",
     shaft: "",
     noOfShaft: 1,
@@ -5117,7 +6289,10 @@ async function openAddMixRollDialog() {
   addMixRollForm.value = emptyAddMixRollForm(unit);
   addMixRollMaxShaft.value = 0;
   addMixRollExtraColors.value = [];
+  addMixRollShaftError.value = "";
   showAddMixRollDialog.value = true;
+  await nextTick();
+  mountAddMixColourLinks();
   try {
     const opts = await fetchGsmMixRollFormOptions(unit, mixBrowseArgs());
     addMixRollMaxShaft.value = Number(opts.max_shaft_inches) || 0;
@@ -5134,7 +6309,9 @@ function closeAddMixRollDialog() {
   if (addMixRollBusy.value) {
     return;
   }
+  destroyAddMixColourLinks();
   showAddMixRollDialog.value = false;
+  addMixRollShaftError.value = "";
 }
 
 async function submitAddMixRoll() {
@@ -5142,6 +6319,14 @@ async function submitAddMixRoll() {
     return;
   }
   const f = addMixRollForm.value;
+  const shaftFmt = formatMixShaftDetails(f.shaft);
+  if (!shaftFmt.ok) {
+    addMixRollShaftError.value = 'Use format like 32" + 32" + 32"';
+    frappe.msgprint(__('Shaft Details must look like 32" + 32" + 32"'));
+    return;
+  }
+  f.shaft = shaftFmt.value;
+  f.mixName = String(f.mixName || "").trim().toUpperCase();
   addMixRollBusy.value = true;
   try {
     const browse = mixBrowseArgs();
@@ -5149,11 +6334,11 @@ async function submitAddMixRoll() {
       unit: f.unit,
       color1: f.color1,
       color2: f.color2,
-      mix_name: String(f.mixName || "").trim(),
+      mix_name: f.mixName,
       quality: f.quality,
       cl_type: f.clType,
       gsm: f.gsm,
-      shaft: String(f.shaft || "").trim(),
+      shaft: f.shaft,
       no_of_shaft: f.noOfShaft || 1,
       kg: f.kg || 0,
       planned_date: browse.plannedDate,
@@ -5162,6 +6347,7 @@ async function submitAddMixRoll() {
       filter_month: browse.filterMonth,
       run_date: browse.runDate,
     });
+    destroyAddMixColourLinks();
     showAddMixRollDialog.value = false;
     await loadMixRollCandidates({ skipRestore: true });
     const created = res.mix || {};
@@ -5292,23 +6478,48 @@ async function refreshMixRollLinesFromSpr() {
   }
 }
 
+function humanJobIdFromTag(raw) {
+  const j = _cstr(raw);
+  if (!j) {
+    return "";
+  }
+  if (j.includes("::")) {
+    const tail = j.split("::").pop();
+    if (/^\d+$/.test(tail)) {
+      return tail;
+    }
+  }
+  return j;
+}
+
 function displayRollJobId(row) {
-  if (!row?.is_mix_roll_row) {
-    return row?.job_id || row?.job || "—";
+  if (row?.is_mix_roll_row) {
+    const fromRow = _cstr(row.job_id || row.job);
+    if (fromRow.toUpperCase().startsWith("MIX-")) {
+      return fromRow;
+    }
+    const spr = _cstr(row.spr_name);
+    const mix =
+      (mixRollCandidates.value || []).find((item) => spr && _cstr(item.spr_name) === spr) ||
+      (spr && _cstr(activeMixRoll.value?.spr_name) === spr ? activeMixRoll.value : null);
+    const fromMix = _cstr(mix?.job_id);
+    if (fromMix.toUpperCase().startsWith("MIX-")) {
+      return fromMix;
+    }
+    return fromMix || humanJobIdFromTag(fromRow) || "—";
   }
-  const fromRow = _cstr(row.job_id || row.job);
-  if (fromRow.toUpperCase().startsWith("MIX-")) {
-    return fromRow;
+  if (isSheetCuttingEntry.value) {
+    const entry =
+      selectedEntries.value.find((e) => e.ppId === row?.pp_id) ||
+      selectedEntries.value[0] ||
+      null;
+    const fromEntry = _cstr(entry?.jobId || entry?.job_id);
+    if (fromEntry && !fromEntry.includes("::")) {
+      return fromEntry;
+    }
+    return humanJobIdFromTag(row?.job_id || row?.job_tag || row?.job) || "1";
   }
-  const spr = _cstr(row.spr_name);
-  const mix =
-    (mixRollCandidates.value || []).find((item) => spr && _cstr(item.spr_name) === spr) ||
-    (spr && _cstr(activeMixRoll.value?.spr_name) === spr ? activeMixRoll.value : null);
-  const fromMix = _cstr(mix?.job_id);
-  if (fromMix.toUpperCase().startsWith("MIX-")) {
-    return fromMix;
-  }
-  return fromMix || fromRow || "—";
+  return humanJobIdFromTag(row?.job_id || row?.job) || row?.job_id || row?.job || "—";
 }
 
 function mixRowsForActive() {
@@ -5350,7 +6561,10 @@ function copyMixRollValues(target, source) {
     gross_weight: source.gross_weight,
     planned_qty: source.is_mix_roll_row ? 0 : source.planned_qty,
     custom_core_width_mm: source.custom_core_width_mm,
+    custom_core_type: source.custom_core_type || source.core_type || "",
+    core_type: source.core_type || source.custom_core_type || "",
     custom_polybag_kgs: source.custom_polybag_kgs,
+    custom_polybag_size: source.custom_polybag_size || "",
     custom_diameter_inches: source.custom_diameter_inches,
     custom_cbm_cubic_meters: source.custom_cbm_cubic_meters,
     row_locked: source.row_locked,
@@ -5646,19 +6860,14 @@ async function saveMixRollRow(row) {
   if (!sprName) {
     return;
   }
-  const gross = sprNormalizeGrossWeightInput(row.gross_weight);
-  if (gross <= 0) {
-    frappe.msgprint(__("Enter gross weight before saving."));
-    return;
-  }
   if (!row.batch_no) {
     frappe.msgprint(__("Batch number is required."));
     return;
   }
-  if (!sprFlt(row.produced_length_mtrs)) {
-    frappe.msgprint(__("Enter produced length before saving."));
+  if (!requireGsmRollEntryFields(row)) {
     return;
   }
+  syncCoreTypeWeight(row);
   recalcMixRollRow(row);
   mixRollBusy.value = true;
   try {
@@ -5668,6 +6877,8 @@ async function saveMixRollRow(row) {
       sprName,
       shift: shift.value,
       rollPayload: payload,
+      boardSlug: BOARD_SLUG.value || "",
+      processScope: processScopeKey.value || "",
     });
     row.row_locked = 1;
     row.row_ready_for_print = 1;
@@ -5697,6 +6908,10 @@ async function saveMixRollRow(row) {
     }
     if (saved.custom_polybag_kgs != null) {
       row.custom_polybag_kgs = saved.custom_polybag_kgs;
+    }
+    // Prefer server value when present; do not wipe a client selection with blank serialize.
+    if (saved.custom_polybag_size) {
+      row.custom_polybag_size = saved.custom_polybag_size;
     }
     row.planned_qty = 0;
     syncMixRollRowViews(row);
@@ -5737,6 +6952,15 @@ function openMixingDialog() {
 
 function openBreakdownDialog() {
   openGsmBreakdownDialog({
+    headerUnit: headerUnit.value || filterUnit.value,
+    runDate: runDate.value,
+    shift: shift.value,
+    shiftSessionId: shiftSession.value?.name || "",
+  });
+}
+
+function openKapadaUsageDialog() {
+  openGsmKapadaUsageDialog({
     headerUnit: headerUnit.value || filterUnit.value,
     runDate: runDate.value,
     shift: shift.value,
@@ -5792,8 +7016,11 @@ function openWastageDialog() {
     sessionSprList: wastageRecycleSprList.value,
     rollLines: rollLines.value,
     onRollWasted: handleRollWasted,
-    laminationMode: !!(isLaminationMode.value || isSlittingEntry.value || isFlexoEntry.value),
-    wasteProfile: isSlittingEntry.value ? "slitting" : "lamination",
+    laminationMode: !!(usesOrderCardSidebar.value),
+    // Rewinding + slitting: Roll Waste + Other Wastage only (no Running Patty).
+    hidePattyWastage: !!(isRewindingEntry.value || isSlittingEntry.value),
+    // Flexo / Slitting Other Waste: WASTE - 006 (Input Fabric Waste) only.
+    wasteProfile: isFlexoEntry.value ? "flexo" : isSlittingEntry.value ? "slitting" : "lamination",
     headerUnit: headerUnit.value || filterUnit.value,
     runDate: runDate.value,
     shift: shift.value,
@@ -5877,16 +7104,32 @@ const canCreateSprs = computed(
     shift.value
 );
 
+/** Rolls that will actually be submitted (draft SPRs only — skip already-submitted orders still on the grid). */
+const rollsPendingSubmit = computed(() => {
+  const draftPp = new Set(submitSprList.value.map((s) => s.pp_id).filter(Boolean));
+  const draftMix = new Set(mixSubmitSprList.value.map((s) => s.spr_name).filter(Boolean));
+  return submitConfirmRolls.value.filter((r) => {
+    // Resume visibility rows from submitted SPRs must never re-enter the submit payload.
+    if (Number(r.spr_docstatus) === 1 || !!cint(r.spr_submitted)) {
+      return false;
+    }
+    if (r.is_mix_roll_row) {
+      return !!r.spr_name && draftMix.has(r.spr_name);
+    }
+    return !!r.pp_id && draftPp.has(r.pp_id);
+  });
+});
+
 const canSubmitEntry = computed(() => {
   if (!shiftOpened.value || submitInProgress.value) {
     return false;
   }
-  if (!allSubmitSprList.value.length || !submitConfirmRolls.value.length) {
+  if (!allSubmitSprList.value.length || !rollsPendingSubmit.value.length) {
     return false;
   }
-  // Completeness only — Save Row is enforced in openSubmitConfirmDialog / submitEntry
-  // so the button stays clickable and can auto-save unsaved lines.
-  return submitConfirmRolls.value.every(
+  // Completeness only for draft-order rolls. Submitted-order rows left on the grid
+  // (e.g. K26028 after partial shift submit) must not block Submit Entry for the balance.
+  return rollsPendingSubmit.value.every(
     (r) =>
       (r.is_mix_roll_row ? r.spr_name : sprNameForPp(r.pp_id)) &&
       r.batch_no &&
@@ -5895,7 +7138,7 @@ const canSubmitEntry = computed(() => {
 });
 
 const allSubmitRollsSaved = computed(() =>
-  submitConfirmRolls.value.every((r) => r.row_locked || r.spr_item_name)
+  rollsPendingSubmit.value.every((r) => r.row_locked || r.spr_item_name)
 );
 
 const toleranceFormComplete = computed(() => {
@@ -5908,10 +7151,107 @@ const toleranceFormComplete = computed(() => {
   });
 });
 
+function jobIsComplete(job) {
+  if (!job) return false;
+  if (job.quota_full || job.wo_terminal) return true;
+  const maxShafts = cint(job.max_shafts);
+  const maxRolls = cint(job.max_rolls);
+  const shafts = cint(job.job_shafts_produced);
+  const rolls = cint(job.job_rolls_produced);
+  const shaftsDone = maxShafts <= 0 || shafts >= maxShafts;
+  const rollsDone = maxRolls <= 0 || rolls >= maxRolls;
+  return maxShafts > 0 && maxRolls > 0 && shaftsDone && rollsDone;
+}
+
+/** Only one live job (yellow): selected + incomplete, prefer unlocked grid rows, else last selected. */
+const liveJobEntryKey = computed(() => {
+  if (!selectionLocked.value || !selectedEntries.value.length) {
+    return "";
+  }
+  const incomplete = selectedEntries.value.filter((e) => {
+    const job = findBoardJob(e.ppId || e.pp_id, e.jobId || e.job_id);
+    return job ? !jobIsComplete(job) : true;
+  });
+  if (!incomplete.length) {
+    return "";
+  }
+  const unlockedKeys = new Set();
+  for (const row of rollLines.value || []) {
+    if (row && !row.row_locked && !row.is_wasted && !row.is_bundle_row) {
+      const pp = row.pp_id || row.ppId;
+      const jid = row.job_id || row.jobId;
+      if (pp && jid) {
+        unlockedKeys.add(entryKeyJob(pp, jid));
+      }
+    }
+  }
+  for (let i = incomplete.length - 1; i >= 0; i -= 1) {
+    const e = incomplete[i];
+    const key = e.key || entryKeyJob(e.ppId || e.pp_id, e.jobId || e.job_id);
+    if (unlockedKeys.has(key)) {
+      return key;
+    }
+  }
+  const last = incomplete[incomplete.length - 1];
+  return last.key || entryKeyJob(last.ppId || last.pp_id, last.jobId || last.job_id);
+});
+
+function findBoardJob(ppId, jobId) {
+  const pp = _cstr(ppId);
+  const jid = _cstr(jobId);
+  if (!pp || !jid) return null;
+  for (const grp of jobOrderGroups.value || []) {
+    if (_cstr(grp.ppId) !== pp) continue;
+    for (const job of grp.jobs || []) {
+      if (_cstr(job.job_id) === jid) return job;
+    }
+  }
+  for (const grp of completedJobOrderGroups.value || []) {
+    if (_cstr(grp.ppId) !== pp) continue;
+    for (const job of grp.jobs || []) {
+      if (_cstr(job.job_id) === jid) return job;
+    }
+  }
+  return null;
+}
+
+function jobProgressStatus(job) {
+  if (!job) return "pending";
+  if (jobIsComplete(job)) return "completed";
+  const key = entryKeyJob(job.pp_id, job.job_id);
+  if (key && key === liveJobEntryKey.value) return "running";
+  // Selected earlier in this locked session but no longer live → green (done for now)
+  if (isJobSelected(job)) return "completed";
+  const shafts = cint(job.job_shafts_produced);
+  const rolls = cint(job.job_rolls_produced);
+  if (shafts > 0 || rolls > 0) return "completed";
+  return "pending";
+}
+
 function jobRowClass(job) {
+  const progress = jobProgressStatus(job);
   return {
     selected: isJobSelected(job),
     "gpe-line-disabled": !job.selectable,
+    "gpe-job-completed": progress === "completed",
+    "gpe-job-running": progress === "running",
+    "gpe-job-pending": progress === "pending",
+  };
+}
+
+function sessionEntryProgressClass(entry) {
+  const job = findBoardJob(entry?.ppId || entry?.pp_id, entry?.jobId || entry?.job_id);
+  let progress = "completed";
+  if (job) {
+    progress = jobProgressStatus(job);
+  } else {
+    const key = entry?.key || entryKeyJob(entry?.ppId || entry?.pp_id, entry?.jobId || entry?.job_id);
+    if (key && key === liveJobEntryKey.value) progress = "running";
+  }
+  return {
+    "gpe-session-completed": progress === "completed",
+    "gpe-session-running": progress === "running",
+    "gpe-session-pending": progress === "pending",
   };
 }
 
@@ -5949,9 +7289,6 @@ function toggleJob(job, ev) {
   const next = selectedEntries.value.filter((e) => e.key !== snap.key);
   if (checked) {
     next.push(snap);
-    if (sessionSprIsSubmitted(snap.ppId)) {
-      forceNewSprByPp.value = { ...forceNewSprByPp.value, [snap.ppId]: true };
-    }
   }
   selectedEntries.value = next;
   scheduleAutosave();
@@ -5982,9 +7319,6 @@ function onJobLabelClick(job) {
   const next = selectedEntries.value.filter((e) => e.key !== snap.key);
   if (!isJobSelected(job)) {
     next.push(snap);
-    if (sessionSprIsSubmitted(snap.ppId)) {
-      forceNewSprByPp.value = { ...forceNewSprByPp.value, [snap.ppId]: true };
-    }
   }
   selectedEntries.value = next;
   scheduleAutosave();
@@ -6562,12 +7896,34 @@ function openWorkOrder(wo) {
 }
 
 function rowBandClass(row) {
+  // Sheet Cutting: after Save Row, force green (no Produced GSM band to colour by).
+  if (row && row.row_locked && !row.is_wasted && isSheetCuttingEntry.value) {
+    return "gpe-row-saved";
+  }
+  // Only unlocked rolls for the live job → yellow (not every unlocked row).
+  if (row && !row.row_locked && !row.is_wasted && !row.is_bundle_row) {
+    const key = entryKeyJob(row.pp_id || row.ppId, row.job_id || row.jobId);
+    if (key && key === liveJobEntryKey.value) {
+      return "gpe-row-entering";
+    }
+  }
   const hasWeight = sprNormalizeGrossWeightInput(row.gross_weight) > 0;
   return sprGsmBandClass(row.gsm, row.produced_gsm, hasWeight);
 }
 
 function applyRollRowRecalc(row) {
-  const updated = sprRecalcRollRow({ ...row, core_width_options: coreWidthOptions.value });
+  syncInsertCoreTypeWeight(row);
+  const insertBw = insertCoreBaseWeightForRow(row);
+  if (insertBw > 0) {
+    row.custom_insert_core_base_weight_kgs = insertBw;
+  }
+  const updated = sprRecalcRollRow({
+    ...row,
+    core_width_options: coreWidthOptions.value,
+    insert_core_width_options: insertCoreWidthOptions.value,
+    core_base_weight_kgs: coreBaseWeightForRow(row),
+    custom_insert_core_base_weight_kgs: insertBw,
+  });
   row.net_weight = updated.net_weight;
   row.produced_gsm = updated.produced_gsm;
   if (!row.is_mix_roll_row) {
@@ -6685,7 +8041,14 @@ function markSessionSprsSubmitted(submittedRows) {
       submitted: true,
       docstatus: 1,
     };
-    forceNewSprByPp.value = { ...forceNewSprByPp.value, [ppId]: false };
+    // Quota remaining → Create New SPR next. Quota full → Manual Job for extras.
+    const cleared = { ...forceNewSprByPp.value };
+    if (ppHasRemainingQuota(ppId)) {
+      cleared[ppId] = true;
+    } else {
+      delete cleared[ppId];
+    }
+    forceNewSprByPp.value = cleared;
   }
   sessionSprs.value = next;
   scheduleAutosave();
@@ -6706,14 +8069,91 @@ function widthDisplay(row) {
   return row.width_inch != null && row.width_inch !== "" ? row.width_inch : "";
 }
 
+function sheetSizeDisplay(row) {
+  if (!row) {
+    return "—";
+  }
+  const sz = _cstr(row.custom_sheet_size || row.sheet_size || "");
+  if (sz) {
+    return sz;
+  }
+  const boardJob =
+    jobBoardJobs.value.find(
+      (j) => j.pp_id === row.pp_id && String(j.job_id) === String(humanJobIdFromTag(row.job_id || row.job) || "1")
+    ) || jobBoardJobs.value.find((j) => j.pp_id === row.pp_id);
+  return jobSheetSize(boardJob) || widthDisplay(row) || "—";
+}
+
+function formatPcs(v) {
+  const n = sprFlt(v);
+  return n > 0 ? String(Math.round(n)) : "—";
+}
+
+function recalcSheetCuttingTotalPcs(row) {
+  if (!row) {
+    return;
+  }
+  const pcs = cint(row.custom_pcs_per_bundle) || 0;
+  const bun = cint(row.custom_bundle_per_bora) || 0;
+  row.custom_total_pcs = pcs > 0 && bun > 0 ? pcs * bun : 0;
+}
+
+function onSheetCuttingPcsInput(row) {
+  recalcSheetCuttingTotalPcs(row);
+  onRowEdit(row);
+}
+
+function onBoraChange(row) {
+  const code = _cstr(row?.custom_bora);
+  const hit = (boraOptions.value || []).find((b) => b.name === code);
+  if (hit) {
+    row.custom_bora_size = hit.bora_size || "";
+    row.custom_weight_per_bora = sprFlt(hit.weight_per_bora) || 0;
+  } else {
+    row.custom_bora_size = "";
+    row.custom_weight_per_bora = 0;
+  }
+  onRowEdit(row);
+}
+
+function onBoraSelectFocus() {
+  if (!boraOptions.value.length) {
+    void loadBoraOptions();
+  }
+}
+
+function resolveBundleJobDisplay(ppId, jobId, m = {}) {
+  const jid = String(jobId || m.job_id || "").trim();
+  const boardJob =
+    jobBoardJobs.value.find((j) => j.pp_id === ppId && String(j.job_id) === jid) || null;
+  // Prefer the job picked in the Bundle dialog — never the first sidebar job for this PP
+  // (that caused 80 GSM Job 3 rows to flash as Job 1's 70 GSM).
+  const entryMatch =
+    selectedEntries.value.find(
+      (e) => e.ppId === ppId && String(e.jobId || e.job_id || "") === jid
+    ) || null;
+  const entryAny =
+    selectedEntries.value.find((e) => e.ppId === ppId) || selectedEntries.value[0] || {};
+  return {
+    job_id: jid || entryMatch?.jobId || entryMatch?.job_id || entryAny.jobId || entryAny.job_id || "1",
+    quality: m.quality || boardJob?.quality || entryMatch?.quality || "",
+    color: m.color || boardJob?.color || entryMatch?.color || entryAny.color || "",
+    gsm: cint(m.gsm) || cint(boardJob?.gsm) || cint(entryMatch?.gsm) || 0,
+    order_code: m.order_code || entryMatch?.orderCode || entryAny.orderCode || "",
+    width_inch: sprFlt(
+      m.segment_width || m.width_inch || entryMatch?.width_inch || entryAny.width_inch || 0
+    ),
+    meter_roll: sprFlt(m.meter_roll || boardJob?.meter_roll || 0),
+  };
+}
+
 async function handleBundleApplyResult(m, ppId) {
   if (!m || m.status !== "ok") {
     return;
   }
   if (m.pending) {
-    const entry =
-      selectedEntries.value.find((e) => e.ppId === ppId) || selectedEntries.value[0] || {};
-    const width = sprFlt(m.segment_width || m.width_inch || entry.width_inch || 0);
+    const meta = resolveBundleJobDisplay(ppId, m.job_id, m);
+    const width = sprFlt(m.segment_width || m.width_inch || meta.width_inch || 0);
     const bundleSeq = nextCreationSeq();
     const bundleRow = {
       _id: `bundle-${Date.now()}-${bundleSeq}`,
@@ -6721,7 +8161,7 @@ async function handleBundleApplyResult(m, ppId) {
       is_bundle_row: true,
       bundle_pending: true,
       bundle_apply: {
-        job_id: m.job_id || entry.jobId || entry.job_id || "1",
+        job_id: meta.job_id,
         width_inch: width,
         no_of_packaging: m.pack_count || 1,
         whole_gross_kg: m.whole_gross_kg,
@@ -6730,11 +8170,11 @@ async function handleBundleApplyResult(m, ppId) {
         pp_id: ppId,
       },
       pp_id: ppId,
-      party_code: m.order_code || entry.orderCode || "",
-      job_id: m.job_id || entry.jobId || entry.job_id || "1",
-      quality: m.quality || entry.quality || "",
-      color: m.color || entry.color || "",
-      gsm: m.gsm || entry.gsm || "",
+      party_code: meta.order_code || "",
+      job_id: meta.job_id,
+      quality: meta.quality || "",
+      color: meta.color || "",
+      gsm: meta.gsm || 0,
       width_inch: width,
       width_label: m.width_label || "",
       pack_count: m.pack_count || 0,
@@ -6743,7 +8183,7 @@ async function handleBundleApplyResult(m, ppId) {
       roll_no: "",
       roll_numbers: "",
       combination: "",
-      meter_roll: m.meter_roll || 0,
+      meter_roll: meta.meter_roll || m.meter_roll || 0,
       produced_length_mtrs: sprWholeMtrs(m.produced_length_mtrs) || 0,
       produced_gsm: 0,
       net_weight: 0,
@@ -6761,6 +8201,13 @@ async function handleBundleApplyResult(m, ppId) {
       custom_core_width_mm: pickCoreForFabricWidth(width, ""),
       core_width_options: coreWidthOptions.value,
     };
+    const boardJob =
+      jobBoardJobs.value.find((j) => j.pp_id === ppId && String(j.job_id) === String(meta.job_id)) ||
+      jobBoardJobs.value.find((j) => j.pp_id === ppId);
+    if (boardJob) {
+      bundleRow.custom_no_of_shaft = currentShaftNoForJob(withLocalPendingQuota(boardJob));
+    }
+    syncBundleCreationSeqFromChildren(bundleRow);
     rollLines.value = sortRollLinesLifo([bundleRow, ...rollLines.value]);
     saveStatus.value = __("Enter diameter and bay, then Save Row");
     scheduleAutosave();
@@ -6768,6 +8215,12 @@ async function handleBundleApplyResult(m, ppId) {
       message: __("Bundle row added. Enter diameter and bay, then Save Row."),
       indicator: "blue",
     });
+    // Auto-create balance direct widths (e.g. 48") for this shaft after packing 2".
+    try {
+      await fillBalanceShaftRowsAfterBundle(bundleRow);
+    } catch (e) {
+      console.warn("fillBalanceShaftRowsAfterBundle", e);
+    }
     return;
   }
   let coreItem = "";
@@ -6901,6 +8354,7 @@ function pickJobIdForLine(line) {
 
 function buildRollPayload(row) {
   const meta = orderMetaForPp(row.pp_id);
+  const gsmParts = isLaminationMode.value ? resolveLaminationGsmParts(row) : {};
   return {
     pp_id: row.pp_id,
     planning_table_row: row.planning_table_row,
@@ -6909,7 +8363,17 @@ function buildRollPayload(row) {
     item_name: row.item_name,
     quality: row.quality || meta.quality || "",
     color: row.color || row.fabric_colour || meta.color || "",
-    gsm: row.gsm,
+    design_code: row.design_code || meta.designCode || "",
+    design_name: row.design_name || meta.designName || "",
+    custom_design_code: row.design_code || meta.designCode || "",
+    custom_design_name: row.design_name || meta.designName || "",
+    gsm: row.gsm || gsmParts.gsm || 0,
+    fabric_gsm: gsmParts.fabric_gsm || cint(row.fabric_gsm) || 0,
+    lam_gsm: gsmParts.lam_gsm || cint(row.lam_gsm) || 0,
+    bopp_gsm: gsmParts.bopp_gsm || cint(row.bopp_gsm) || 0,
+    custom_fabric_gsm: gsmParts.fabric_gsm || cint(row.custom_fabric_gsm || row.fabric_gsm) || 0,
+    custom_lam_gsm: gsmParts.lam_gsm || cint(row.custom_lam_gsm || row.lam_gsm) || 0,
+    custom_bopp_gsm: gsmParts.bopp_gsm || cint(row.custom_bopp_gsm || row.bopp_gsm) || 0,
     batch_no: row.batch_no,
     roll_no: row.roll_no,
     width_inch: row.width_inch,
@@ -6922,7 +8386,18 @@ function buildRollPayload(row) {
     work_order: row.work_order,
     uom: row.uom || "Kg",
     custom_core_width_mm: row.custom_core_width_mm,
-    custom_polybag_kgs: row.custom_polybag_kgs,
+    custom_core_type: row.custom_core_type || row.core_type || "",
+    core_type: row.core_type || row.custom_core_type || "",
+    core_base_weight_kgs: sprFlt(row.core_base_weight_kgs),
+    custom_insert_core: cint(row.custom_insert_core) ? 1 : 0,
+    custom_insert_core_width_mm: row.custom_insert_core_width_mm || "",
+    custom_insert_core_type: row.custom_insert_core_type || row.insert_core_type || "",
+    insert_core_type: row.insert_core_type || row.custom_insert_core_type || "",
+    custom_insert_core_base_weight_kgs:
+      insertCoreBaseWeightForRow(row) || sprFlt(row.custom_insert_core_base_weight_kgs),
+    // Always send a number (empty input → 0) so Save Row can clear Item-default polybag.
+    custom_polybag_kgs: sprFlt(row.custom_polybag_kgs),
+    custom_polybag_size: row.custom_polybag_size || "",
     custom_diameter_inches: row.custom_diameter_inches,
     custom_diameter: sprFlt(row.custom_diameter_inches),
     custom_cbm_cubic_meters: row.custom_cbm_cubic_meters,
@@ -6930,7 +8405,20 @@ function buildRollPayload(row) {
     custom_bay: row.custom_bay || "",
     custom_unit: headerUnit.value || row.custom_unit || "",
     run_date: runDate.value || "",
-    job_id: row.job_id || row.job || "",
+    job_tag: row.job_tag || (String(row.job || "").includes("::") ? row.job : "") || "",
+    job: row.job_tag || row.job || "",
+    job_id: row.job_tag || row.job || row.job_id || "",
+    custom_sheet_size: row.custom_sheet_size || "",
+    custom_pcs_per_bundle: cint(row.custom_pcs_per_bundle) || 0,
+    custom_bundle_per_bora: cint(row.custom_bundle_per_bora) || 0,
+    custom_total_pcs: sprFlt(row.custom_total_pcs) || 0,
+    custom_bora: row.custom_bora || "",
+    custom_bora_size: row.custom_bora_size || "",
+    custom_weight_per_bora: sprFlt(row.custom_weight_per_bora) || 0,
+    // Embedded so server Save Row validation cannot fall back to fabric rules
+    // if top-level board_slug / process_scope args are dropped.
+    pe_board_slug: BOARD_SLUG.value || "",
+    pe_process_scope: processScopeKey.value || "",
     custom_no_of_shaft: resolveRowShaftNo(row),
     is_bundle_row: row.is_bundle_row ? 1 : 0,
     row_locked: row.row_locked ? 1 : 0,
@@ -6993,6 +8481,7 @@ async function clearGridEntries() {
 
 async function createSprs(options = {}) {
   const ppIds = Array.isArray(options?.ppIds) ? options.ppIds.filter(Boolean) : [];
+  await syncSessionSprDocstatuses();
   if (!options?.silent && !ppIds.length && !canCreateSprs.value) {
     return false;
   }
@@ -7040,9 +8529,18 @@ async function createSprs(options = {}) {
     }
     return false;
   }
+  for (const e of entries) {
+    flagForceNewSprForPartialSubmit(e.ppId || e.pp_id);
+  }
   const forceNew =
     !!forceNewSprSession.value ||
-    entries.some((e) => !!forceNewSprByPp.value[e.ppId || e.pp_id]);
+    entries.some((e) => {
+      const ppId = e.ppId || e.pp_id;
+      return (
+        !!forceNewSprByPp.value[ppId] ||
+        (sessionSprIsSubmitted(ppId) && ppHasRemainingQuota(ppId))
+      );
+    });
   saveStatus.value = "Creating SPRs…";
   try {
     const res = await frappe.call({
@@ -7068,6 +8566,10 @@ async function createSprs(options = {}) {
           spr_name: row.spr_name,
           order_code: row.order_code,
           label_type: row.label_type,
+          packing: row.packing || row.custom_packing || "",
+          custom_packing: row.custom_packing || row.packing || "",
+          custom_polybag_consumption: row.custom_polybag_consumption || "",
+          custom_insert_core_consumption: row.custom_insert_core_consumption || "",
           reused: row.reused,
           submitted: false,
           docstatus: 0,
@@ -7115,9 +8617,16 @@ async function ensureSprForPp(ppId) {
   if (!ppId) {
     return "";
   }
+  await syncSessionSprDocstatuses();
   let sprName = sprNameForPp(ppId);
   if (sprName) {
     return sprName;
+  }
+  // Submitted + quota full → Manual Job. Submitted + rem shafts → new draft.
+  if (sessionSprIsSubmitted(ppId) && !forceNewSprByPp.value[ppId]) {
+    if (!flagForceNewSprForPartialSubmit(ppId)) {
+      return "";
+    }
   }
   await createSprs({ ppIds: [ppId], silent: true });
   return sprNameForPp(ppId);
@@ -7134,8 +8643,8 @@ function openToleranceDialog(orders) {
 }
 
 async function openSubmitConfirmDialog() {
-  // Auto Save Row any complete lines that still lack spr_item_name / lock.
-  const unsaved = submitConfirmRolls.value.filter((r) => !(r.row_locked || r.spr_item_name));
+  // Auto Save Row only draft-order lines that still lack spr_item_name / lock.
+  const unsaved = rollsPendingSubmit.value.filter((r) => !(r.row_locked || r.spr_item_name));
   const failed = [];
   for (const row of unsaved) {
     try {
@@ -7148,8 +8657,19 @@ async function openSubmitConfirmDialog() {
       failed.push(row.batch_no || row._id);
     }
   }
+  // All session SPRs already submitted → do not overwrite.
+  const sessionHasSpr = shiftSessionSprList.value.some((s) => s?.spr_name);
+  if (sessionHasSpr && !allSubmitSprList.value.length) {
+    const allDone = shiftSessionSprList.value.every(
+      (s) => !s?.spr_name || _sessionSprLooksSubmitted(s) || sessionSprIsSubmitted(s.pp_id)
+    );
+    if (allDone) {
+      frappe.msgprint(__("All SPRs are already submitted — not overwritten."));
+      return;
+    }
+  }
   if (!canSubmitEntry.value || failed.length || !allSubmitRollsSaved.value) {
-    const hasMix = submitConfirmRolls.value.some((r) => r.is_mix_roll_row);
+    const hasMix = rollsPendingSubmit.value.some((r) => r.is_mix_roll_row);
     if (failed.length) {
       frappe.msgprint(
         __(
@@ -7159,6 +8679,12 @@ async function openSubmitConfirmDialog() {
       );
     } else if (hasMix) {
       frappe.msgprint(__("Save each mix roll row, then submit."));
+    } else if (!allSubmitSprList.value.length) {
+      frappe.msgprint(
+        __(
+          "No draft SPR left to submit. Already-submitted orders on the grid are skipped — Create SPR for the balance order first."
+        )
+      );
     } else {
       frappe.msgprint(__("Create SPRs, enter rolls, and Save Row on each line before submit."));
     }
@@ -7331,7 +8857,7 @@ async function submitEntry(overrides = []) {
     frappe.msgprint(__("Create SPRs, enter rolls, and Save Row on each line before submit."));
     return;
   }
-  const unsavedStill = submitConfirmRolls.value.filter((r) => !(r.row_locked || r.spr_item_name));
+  const unsavedStill = rollsPendingSubmit.value.filter((r) => !(r.row_locked || r.spr_item_name));
   if (unsavedStill.length && !overrides.length) {
     frappe.msgprint(
       __(
@@ -7344,7 +8870,7 @@ async function submitEntry(overrides = []) {
   if (!(await ensureGsmDeskSession())) {
     return;
   }
-  const fabricRolls = submitConfirmRolls.value.filter((r) => !r.is_mix_roll_row);
+  const fabricRolls = rollsPendingSubmit.value.filter((r) => !r.is_mix_roll_row);
   const missingSpr = [...new Set(fabricRolls.map((r) => r.pp_id).filter(Boolean))].filter(
     (pp) => !sprNameForPp(pp)
   );
@@ -7360,11 +8886,19 @@ async function submitEntry(overrides = []) {
     startSubmitProgressTimer(submitConfirmRolls.value.length);
     showSubmitConfirmDialog.value = true;
   }
+  let recovered = false;
   try {
     let msg = { status: "ok", submitted: [], failed: [], total_kg: 0 };
     if (submitSprList.value.length) {
       const res = await callSubmitGsm(overrides);
       msg = res.message || msg;
+      if (msg.status === "all_already_submitted") {
+        stopSubmitProgressTimer();
+        showSubmitConfirmDialog.value = false;
+        frappe.msgprint(__("All SPRs are already submitted — not overwritten."));
+        saveStatus.value = "Already submitted";
+        return;
+      }
       if (msg.status === "tolerance_required") {
         stopSubmitProgressTimer();
         showSubmitConfirmDialog.value = false;
@@ -7379,6 +8913,12 @@ async function submitEntry(overrides = []) {
         saveStatus.value = "Submit failed";
         return;
       }
+    } else if (!mixSubmitSprList.value.length) {
+      stopSubmitProgressTimer();
+      showSubmitConfirmDialog.value = false;
+      frappe.msgprint(__("All SPRs are already submitted — not overwritten."));
+      saveStatus.value = "Already submitted";
+      return;
     }
 
     const mixSubmitted = [];
@@ -7400,7 +8940,7 @@ async function submitEntry(overrides = []) {
     // 502 / gateway: server may have submitted — poll remaining failures.
     if (mixFailed.length) {
       const recoverNames = mixFailed.map((f) => f.spr_name);
-      const recovered = await pollGsmSubmitRecovery(recoverNames, { maxAttempts: 12, delayMs: 3000, delayFirst: true });
+      recovered = await pollGsmSubmitRecovery(recoverNames, { maxAttempts: 12, delayMs: 3000, delayFirst: true });
       if (recovered) {
         for (const name of recoverNames) {
           mixSubmitted.push({ spr_name: name, pp_id: "", is_mix_roll: 1, recovered: 1 });
@@ -7426,8 +8966,26 @@ async function submitEntry(overrides = []) {
       }
     }
     showToleranceDialog.value = false;
-    const submitted = [...(msg.submitted || []), ...mixSubmitted];
-    const failed = [...(msg.failed || []), ...mixFailed];
+    let submitted = [...(msg.submitted || []), ...mixSubmitted];
+    let failed = [...(msg.failed || []), ...mixFailed];
+    // Drop false failures: SPR already Submitted on server (late hook / auto-start noise).
+    if (failed.length) {
+      const checkNames = failed.map((f) => f.spr_name).filter(Boolean);
+      try {
+        const headers = await gsmSprHeaders(checkNames);
+        const stillFailed = [];
+        for (const f of failed) {
+          if (cint(headers[f.spr_name]?.docstatus) === 1) {
+            submitted.push({ ...f, recovered: 1 });
+          } else {
+            stillFailed.push(f);
+          }
+        }
+        failed = stillFailed;
+      } catch (hdrErr) {
+        console.warn("partial submit header check", hdrErr);
+      }
+    }
     const partial = failed.length;
     if (partial) {
       frappe.msgprint({
@@ -7466,22 +9024,34 @@ async function submitEntry(overrides = []) {
       return;
     }
     console.error(e);
+    // Only claim success if recovery poll confirmed docstatus=1 on the server.
     if (recovered) {
-      markSessionSprsSubmitted(sprNamesToSubmit.map((sn) => ({ spr_name: sn })));
-      showSubmitSuccess(
-        sprNamesToSubmit.map((sn) => ({ spr_name: sn })),
-        metrics.value.totalNet
-      );
-      saveStatus.value = "Submitted";
-      clearActiveMixRoll();
-      await loadMixRollCandidates();
-      await fetchOrders();
-      return;
+      const confirmed = [];
+      try {
+        const headers = await gsmSprHeaders(sprNamesToSubmit);
+        for (const sn of sprNamesToSubmit) {
+          if (cint(headers[sn]?.docstatus) === 1) {
+            confirmed.push({ spr_name: sn });
+          }
+        }
+      } catch (hdrErr) {
+        console.warn("submit recovery header check", hdrErr);
+      }
+      if (confirmed.length) {
+        markSessionSprsSubmitted(confirmed);
+        showSubmitSuccess(confirmed, metrics.value.totalNet);
+        saveStatus.value = "Submitted";
+        clearActiveMixRoll();
+        await loadMixRollCandidates();
+        await fetchOrders();
+        return;
+      }
     }
     saveStatus.value = "Submit failed";
-    submitErrorMessage.value = __("Submit failed. The server may still be processing — refresh and check SPR status.");
+    const detail = gsmUserErrorMessage(e);
+    submitErrorMessage.value = detail || __("Submit failed. The server may still be processing — refresh and check SPR status.");
     submitDialogPhase.value = "error";
-    frappe.msgprint(__("Submit failed. Check console or refresh SPR status."));
+    frappe.msgprint(submitErrorMessage.value);
   } finally {
     stopSubmitProgressTimer();
     submitInProgress.value = false;
@@ -7506,20 +9076,18 @@ function submitWithTolerance() {
 }
 
 function bundleRowPackReady(row) {
+  if (!requireGsmRollEntryFields(row)) {
+    return false;
+  }
   const dia = sprFlt(row?.custom_diameter_inches);
-  if (dia <= 0) {
-    frappe.msgprint(__("Enter diameter before Save Row."));
-    return false;
-  }
-  if ((bayOptions.value || []).length && !String(row?.custom_bay || "").trim()) {
-    frappe.msgprint(__("Select a bay before Save Row."));
-    return false;
-  }
   row.custom_cbm_cubic_meters = sprCalcCbmFromDiameter(row.width_inch, dia);
   return true;
 }
 
 async function savePendingBundleRow(row) {
+  if (!row || row._saving) {
+    return;
+  }
   if (!bundleRowPackReady(row)) {
     return;
   }
@@ -7530,6 +9098,7 @@ async function savePendingBundleRow(row) {
   }
   const apply = row.bundle_apply || {};
   const dia = sprFlt(row.custom_diameter_inches);
+  row._saving = true;
   saveStatus.value = "Saving bundle…";
   try {
     const res = await frappe.call({
@@ -7548,10 +9117,18 @@ async function savePendingBundleRow(row) {
         custom_bay: row.custom_bay || "",
         custom_core_width_mm: row.custom_core_width_mm || "",
         custom_polybag_kgs: sprFlt(row.custom_polybag_kgs),
+        core_type: row.core_type || row.custom_core_type || "",
+        custom_core_type: row.custom_core_type || row.core_type || "",
       },
     });
     const m = res.message || {};
+    const pendingId = _cstr(row._id);
     row.bundle_pending = false;
+    // Keep pack fields visible even if session sync briefly omits them.
+    row.custom_diameter_inches = dia;
+    row.core_type = row.core_type || row.custom_core_type || "";
+    row.custom_core_type = row.custom_core_type || row.core_type || "";
+    syncCoreTypeWeight(row);
     row.batch_no = m.bundle_batch_no || row.batch_no;
     row.child_roll_batches = m.child_roll_batches || [];
     row.child_spr_item_names = m.child_spr_item_names || [];
@@ -7564,15 +9141,47 @@ async function savePendingBundleRow(row) {
     row.width_label = m.width_label || row.width_label;
     row.row_locked = 1;
     row.row_ready_for_print = 1;
+    // Serial = packed child roll nos (27–29), not a boosted nextCreationSeq.
+    syncBundleCreationSeqFromChildren(row);
+    if (!(cint(row.creation_seq) > 0)) {
+      row.creation_seq = nextCreationSeq();
+    }
+    if (pendingId && !consumedPendingBundleIds.value.includes(pendingId)) {
+      consumedPendingBundleIds.value = [...consumedPendingBundleIds.value, pendingId];
+    }
+    // Drop any leftover unlocked draft clones of this pending bundle (empty batch_no).
+    rollLines.value = sortRollLinesLifo(
+      rollLines.value.filter((r) => {
+        if (r === row) {
+          return true;
+        }
+        if (!r?.is_bundle_row || r.row_locked || r.batch_no) {
+          return true;
+        }
+        if (pendingId && _cstr(r._id) === pendingId) {
+          return false;
+        }
+        return true;
+      })
+    );
+    persistDraft();
     scheduleAutosave();
     saveStatus.value = "Saved to SPR";
     frappe.show_alert({ message: __("Bundle saved to {0}", [sprName]), indicator: "green" });
+    // If operator packed first, create any remaining direct widths (48") on this shaft.
+    try {
+      await fillBalanceShaftRowsAfterBundle(row);
+    } catch (e) {
+      console.warn("fillBalanceShaftRowsAfterBundle", e);
+    }
     await loadJobBoard();
     await fetchOrders();
   } catch (e) {
     console.error(e);
     saveStatus.value = "Save failed";
     frappe.msgprint(__("Could not save bundle."));
+  } finally {
+    row._saving = false;
   }
 }
 
@@ -7585,26 +9194,58 @@ async function saveExistingBundlePackFields(row) {
     frappe.msgprint(__("This order has no SPR yet. Click Create SPR, then Save Row."));
     return;
   }
+  const keepDia = sprFlt(row.custom_diameter_inches);
+  const keepCbm = row.custom_cbm_cubic_meters;
+  const keepCoreType = _cstr(row.core_type || row.custom_core_type);
+  const keepBay = row.custom_bay || "";
+  const keepCore = row.custom_core_width_mm || "";
+  const keepPoly = sprFlt(row.custom_polybag_kgs);
   saveStatus.value = "Saving row…";
   try {
-    await frappe.call({
+    const res = await frappe.call({
       method: "production_entry.production_planning.unified_production_entry_api.gsm_update_bundle_pack_fields",
       args: {
         spr_name: sprName,
         child_roll_batches: JSON.stringify(row.child_roll_batches || []),
         bundle_batch_no: row.batch_no || "",
         job_id: row.job_id || row.job || "",
-        custom_diameter_inches: sprFlt(row.custom_diameter_inches),
-        custom_cbm_cubic_meters: row.custom_cbm_cubic_meters,
-        custom_bay: row.custom_bay || "",
+        custom_diameter_inches: keepDia,
+        custom_cbm_cubic_meters: keepCbm,
+        custom_bay: keepBay,
         produced_length_mtrs: sprWholeMtrs(row.produced_length_mtrs),
         gross_weight: sprNormalizeGrossWeightInput(row.gross_weight),
-        custom_core_width_mm: row.custom_core_width_mm || "",
-        custom_polybag_kgs: sprFlt(row.custom_polybag_kgs),
+        custom_core_width_mm: keepCore,
+        custom_polybag_kgs: keepPoly,
+        core_type: keepCoreType,
+        custom_core_type: keepCoreType,
       },
     });
+    const saved = res?.message || {};
     row.row_locked = 1;
     row.row_ready_for_print = 1;
+    // Re-apply pack fields so session refresh cannot blank the grid.
+    const dia = normalizeSpiDiameterCbm({
+      custom_diameter_inches: saved.custom_diameter_inches ?? keepDia,
+      custom_diameter: saved.custom_diameter ?? keepDia,
+      custom_cbm_cubic_meters: saved.custom_cbm_cubic_meters ?? keepCbm,
+      custom_cbm: saved.custom_cbm ?? keepCbm,
+    });
+    row.custom_diameter_inches = dia.custom_diameter_inches || keepDia;
+    row.custom_cbm_cubic_meters = dia.custom_cbm_cubic_meters || keepCbm;
+    row.core_type = saved.core_type || saved.custom_core_type || keepCoreType;
+    row.custom_core_type = row.core_type;
+    if (saved.custom_bay != null && saved.custom_bay !== "") {
+      row.custom_bay = saved.custom_bay;
+    } else {
+      row.custom_bay = keepBay;
+    }
+    if (saved.custom_core_width_mm != null && saved.custom_core_width_mm !== "") {
+      row.custom_core_width_mm = saved.custom_core_width_mm;
+    } else {
+      row.custom_core_width_mm = keepCore;
+    }
+    syncCoreTypeWeight(row);
+    persistDraft();
     scheduleAutosave();
     saveStatus.value = "Saved to SPR";
     frappe.show_alert({ message: __("Row saved to {0}", [sprName]), indicator: "green" });
@@ -7613,6 +9254,71 @@ async function saveExistingBundlePackFields(row) {
     saveStatus.value = "Save failed";
     frappe.msgprint(__("Could not save diameter and bay."));
   }
+}
+
+function requireGsmRollEntryFields(row) {
+  const missing = [];
+  if (!(sprNormalizeGrossWeightInput(row?.gross_weight) > 0)) {
+    missing.push(__("Gross Weight (Kg)"));
+  }
+  if (isSheetCuttingEntry.value) {
+    if (!(cint(row?.custom_pcs_per_bundle) > 0)) {
+      missing.push(__("Pcs per Bundle"));
+    }
+    if (!(cint(row?.custom_bundle_per_bora) > 0)) {
+      missing.push(__("Bundle per Bora"));
+    }
+    if (!_cstr(row?.custom_bora)) {
+      missing.push(__("Bora"));
+    }
+  } else {
+    if (!(sprFlt(row?.produced_length_mtrs) > 0)) {
+      missing.push(__("Produced Length (MTR)"));
+    }
+    if (!_cstr(row?.custom_core_width_mm)) {
+      missing.push(__("Core Width"));
+    }
+    if (coreTypesFor(row).length && !_cstr(row?.core_type || row?.custom_core_type)) {
+      missing.push(__("Core Type"));
+    }
+    if (!(sprFlt(row?.custom_diameter_inches) > 0)) {
+      missing.push(__("Diameter (inches)"));
+    }
+    // Polybag Cons. Yes → Size + Kgs required; No/blank → optional
+    if (isYesConsumption(ppConsumptionFlagForRow(row, "custom_polybag_consumption"))) {
+      const ps = _cstr(row?.custom_polybag_size);
+      if (!ps || ps === "-" || ps === "—") {
+        missing.push(__("Polybag Size"));
+      }
+      if (!(sprFlt(row?.custom_polybag_kgs) > 0)) {
+        missing.push(__("Polybag (Kgs)"));
+      }
+    }
+    // Insert Core Cons. Yes → checkbox + width/type/base wt; No/blank → optional
+    if (isYesConsumption(ppConsumptionFlagForRow(row, "custom_insert_core_consumption"))) {
+      if (!cint(row?.custom_insert_core)) {
+        missing.push(__("Insert Core"));
+      }
+      if (!_cstr(row?.custom_insert_core_width_mm)) {
+        missing.push(__("Insert Core Width"));
+      }
+      if (insertCoreTypesFor(row).length && !_cstr(row?.insert_core_type || row?.custom_insert_core_type)) {
+        missing.push(__("Insert Core Type"));
+      }
+      if (!(insertCoreBaseWeightForRow(row) > 0)) {
+        missing.push(__("Insert Core Base Wt"));
+      }
+    }
+  }
+  // Bay required on GSM Production Entry only; other PE pages may omit it.
+  if (isGsmFabricProductionEntry.value && !_cstr(row?.custom_bay)) {
+    missing.push(__("Bay"));
+  }
+  if (!missing.length) {
+    return true;
+  }
+  frappe.msgprint(__("Enter {0} before saving.", [missing.join(", ")]));
+  return false;
 }
 
 async function saveRow(row) {
@@ -7636,30 +9342,62 @@ async function saveRow(row) {
     frappe.msgprint(__("Roll is missing production plan — re-add the row."));
     return;
   }
+  await syncSessionSprDocstatuses();
   let sprName = sprNameForPp(row.pp_id);
   if (!sprName) {
+    if (sessionSprIsSubmitted(row.pp_id) || Number(ppChartMetaForPp(row.pp_id)?.spr_docstatus) === 1) {
+      frappe.msgprint(
+        __(
+          "This order's SPR is already submitted. For extra rolls use Manual Job (not a new draft SPR)."
+        )
+      );
+      return;
+    }
     saveStatus.value = "Creating SPR for this order…";
     sprName = await ensureSprForPp(row.pp_id);
   }
   if (!sprName) {
-    frappe.msgprint(__("This order has no SPR yet. Click Create SPR for new order, then Save Row."));
+    frappe.msgprint(
+      __(
+        sessionSprIsSubmitted(row.pp_id)
+          ? "This order's SPR is already submitted. For extra rolls use Manual Job."
+          : "This order has no draft SPR. Click Create SPR, then Save Row."
+      )
+    );
     return;
   }
   const mapped = sessionSprs.value[row.pp_id];
-  if (!mapped?.spr_name || mapped.spr_name !== sprName) {
-    frappe.msgprint(__("Roll order does not match shift SPR mapping. Create or refresh SPRs."));
-    return;
+  if (!mapped?.spr_name || mapped.spr_name !== sprName || sessionSprIsSubmitted(row.pp_id)) {
+    if (sessionSprIsSubmitted(row.pp_id)) {
+      frappe.msgprint(__("This order's SPR is already submitted. For extra rolls use Manual Job."));
+      return;
+    }
+    if (!sprName) {
+      frappe.msgprint(__("Roll order does not match a draft SPR. Click Create SPR, then Save Row."));
+      return;
+    }
   }
   if (!row.batch_no) {
     frappe.msgprint(__("Batch number is required."));
     return;
   }
-  const gross = sprNormalizeGrossWeightInput(row.gross_weight);
-  if (gross <= 0) {
-    frappe.msgprint(__("Enter gross weight before saving."));
+  if (!requireGsmRollEntryFields(row)) {
     return;
   }
-  const updated = sprRecalcRollRow({ ...row, core_width_options: coreWidthOptions.value });
+  const gross = sprNormalizeGrossWeightInput(row.gross_weight);
+  syncCoreTypeWeight(row);
+  syncInsertCoreTypeWeight(row);
+  const insertBw = insertCoreBaseWeightForRow(row);
+  if (insertBw > 0) {
+    row.custom_insert_core_base_weight_kgs = insertBw;
+  }
+  const updated = sprRecalcRollRow({
+    ...row,
+    core_width_options: coreWidthOptions.value,
+    insert_core_width_options: insertCoreWidthOptions.value,
+    core_base_weight_kgs: coreBaseWeightForRow(row),
+    custom_insert_core_base_weight_kgs: insertBw,
+  });
   row.net_weight = updated.net_weight;
   row.produced_gsm = updated.produced_gsm;
   row.planned_qty = updated.planned_qty;
@@ -7671,6 +9409,8 @@ async function saveRow(row) {
       args: {
         spr_name: sprName,
         shift: shift.value,
+        board_slug: BOARD_SLUG.value || "",
+        process_scope: processScopeKey.value || "",
         roll_payload: JSON.stringify(buildRollPayload({ ...row, row_locked: 1, row_ready_for_print: 1 })),
       },
     });
@@ -7696,6 +9436,24 @@ async function saveRow(row) {
     if (saved.custom_polybag_kgs != null) {
       row.custom_polybag_kgs = saved.custom_polybag_kgs;
     }
+    // Prefer server value when present; do not wipe a client selection with blank serialize.
+    if (saved.custom_polybag_size) {
+      row.custom_polybag_size = saved.custom_polybag_size;
+    }
+    if (saved.custom_insert_core != null) {
+      row.custom_insert_core = cint(saved.custom_insert_core) ? 1 : 0;
+    }
+    if (saved.custom_insert_core_width_mm != null) {
+      row.custom_insert_core_width_mm = saved.custom_insert_core_width_mm || "";
+    }
+    if (saved.custom_insert_core_type != null || saved.insert_core_type != null) {
+      const ict = saved.custom_insert_core_type || saved.insert_core_type || "";
+      row.custom_insert_core_type = ict;
+      row.insert_core_type = ict;
+    }
+    if (saved.custom_insert_core_base_weight_kgs != null) {
+      row.custom_insert_core_base_weight_kgs = sprFlt(saved.custom_insert_core_base_weight_kgs);
+    }
     if (saved.custom_no_of_shaft != null && cint(saved.custom_no_of_shaft) > 0) {
       row.custom_no_of_shaft = cint(saved.custom_no_of_shaft);
     }
@@ -7709,6 +9467,29 @@ async function saveRow(row) {
     }
     if (saved.custom_bay != null) {
       row.custom_bay = saved.custom_bay || "";
+    }
+    if (saved.custom_sheet_size != null) {
+      row.custom_sheet_size = saved.custom_sheet_size || row.custom_sheet_size || "";
+    }
+    if (saved.custom_bora != null) {
+      row.custom_bora = saved.custom_bora || "";
+    }
+    if (saved.custom_bora_size != null) {
+      row.custom_bora_size = saved.custom_bora_size || "";
+    }
+    if (saved.custom_weight_per_bora != null) {
+      row.custom_weight_per_bora = sprFlt(saved.custom_weight_per_bora);
+    }
+    if (saved.custom_pcs_per_bundle != null) {
+      row.custom_pcs_per_bundle = cint(saved.custom_pcs_per_bundle);
+    }
+    if (saved.custom_bundle_per_bora != null) {
+      row.custom_bundle_per_bora = cint(saved.custom_bundle_per_bora);
+    }
+    if (saved.custom_total_pcs != null) {
+      row.custom_total_pcs = sprFlt(saved.custom_total_pcs);
+    } else {
+      recalcSheetCuttingTotalPcs(row);
     }
     if (row.is_mix_roll_row) {
       row.planned_qty = 0;
@@ -7794,7 +9575,12 @@ async function printLabel(row) {
   }
   if (row.is_bundle_row) {
     try {
-      await gsmPrintBundleLabel(sprName, row);
+      const labelType =
+        sessionSprs.value[row.pp_id]?.label_type ||
+        sessionSprs.value[row.pp_id]?.custom_label ||
+        row.label_type ||
+        "";
+      await gsmPrintBundleLabel(sprName, row, { label_type: labelType });
     } catch (e) {
       console.error(e);
       frappe.msgprint(__("Could not open bundle label print."));
@@ -7807,7 +9593,13 @@ async function printLabel(row) {
     return;
   }
   try {
-    await gsmPrintRollLabel(sprName, itemName, row, { operator: operator.value });
+    const gsmParts = isLaminationMode.value ? resolveLaminationGsmParts(row) : {};
+    await gsmPrintRollLabel(sprName, itemName, row, {
+      operator: operator.value,
+      fabric_gsm: gsmParts.fabric_gsm || 0,
+      lam_gsm: gsmParts.lam_gsm || 0,
+      bopp_gsm: gsmParts.bopp_gsm || 0,
+    });
   } catch (e) {
     console.error(e);
     frappe.msgprint(__("Could not open label print."));
@@ -7997,7 +9789,9 @@ function enrichSelectedEntriesFromBoard() {
       if (isLaminationMode.value || isFlexoEntry.value) {
         const meta = orderMetaForPp(entry.ppId);
         const stats = orderDayStatsForPp(entry.ppId);
-        const nextGsm = cint(entry.gsm) || cint(meta.gsm) || 0;
+        const nextGsm = isLaminationMode.value
+          ? cint(meta.gsm) || cint(entry.gsm) || 0
+          : cint(entry.gsm) || cint(meta.gsm) || 0;
         const nextWidth = sprFlt(entry.width_inch) || sprFlt(meta.width_inch) || 0;
         const nextLine = meta.planningLineId || entry.lineId || "";
         const nextTgt = sprFlt(entry.dayTargetKg) || stats.dayTargetKg;
@@ -8008,6 +9802,7 @@ function enrichSelectedEntriesFromBoard() {
         if (
           (meta.planningLineId && meta.planningLineId !== entry.lineId) ||
           !cint(entry.gsm) ||
+          (isLaminationMode.value && cint(meta.gsm) && cint(meta.gsm) !== cint(entry.gsm)) ||
           (!sprFlt(entry.width_inch) && nextWidth) ||
           !sprFlt(entry.dayTargetKg) ||
           entry.dayRemKg == null ||
@@ -8020,7 +9815,6 @@ function enrichSelectedEntriesFromBoard() {
             quality: entry.quality || meta.quality,
             color: entry.color || meta.color,
             gsm: nextGsm,
-            fabric_gsm: nextGsm,
             width_inch: nextWidth || null,
             widthLabel: entry.widthLabel || (nextWidth ? String(nextWidth) : ""),
             dayTargetKg: nextTgt,
@@ -8091,8 +9885,10 @@ async function fetchLaminationOrdersForDate(overrideDate = null) {
       planned_date: o.planned_date || d,
       quality: o.quality,
       color: o.color,
+      design_code: o.design_code || o.custom_design_code || "",
+      design_name: o.design_name || o.custom_design_name || "",
       qty: o.target_kg || o.qty || 0,
-      gsm: cint(o.gsm) || cint(o.fabric_gsm) || cint(o.lam_gsm) || 0,
+      gsm: laminationTotalGsm(o),
       fabric_gsm: cint(o.fabric_gsm) || 0,
       lam_gsm: cint(o.lam_gsm) || 0,
       bopp_gsm: cint(o.bopp_gsm) || 0,
@@ -8110,7 +9906,55 @@ async function fetchLaminationOrdersForDate(overrideDate = null) {
   );
 }
 
+async function fetchSheetCuttingOrdersForDate(overrideDate = null) {
+  const d = overrideDate || ordersBrowseDate();
+  const args = { planned_only: 1, process: "all" };
+  if (viewScope.value === "daily") {
+    args.date = d;
+  } else {
+    const range = buildFetchArgs();
+    if (range.start_date && range.end_date) {
+      args.start_date = range.start_date;
+      args.end_date = range.end_date;
+    } else {
+      args.date = d;
+    }
+  }
+  const r = await frappe.call({
+    method: "production_entry.production_planning.scheduler_api.get_sheet_cutting_order_table_data",
+    args,
+  });
+  return (r.message || []).map((o) =>
+    normalizeChartRow({
+      ...o,
+      pp_id: o.pp_id || o.production_plan,
+      pp_docstatus: o.pp_docstatus != null ? o.pp_docstatus : 1,
+      party_code: o.order_code || o.party_code || o.partyCode,
+      partyCode: o.order_code || o.party_code || o.partyCode,
+      order_code: o.order_code || o.party_code || o.partyCode,
+      customer: o.customer || o.customer_name,
+      unit: o.unit || "JVE - SHEET CUTTING MACHINE",
+      planned_date: o.planned_date || o.plannedDate || d,
+      plannedDate: o.plannedDate || o.planned_date || d,
+      qty: o.qty || o.planned_kgs || o.planned_qty || 0,
+      width_inch: o.width_inch || o.width || o.roll_size || 0,
+      sheet_size:
+        o.sheet_size ||
+        o.sheet_cutting_size ||
+        o.sheet_size_inches ||
+        o.custom_size_in_inch ||
+        o.custom_size_in_mm ||
+        "",
+      itemName: o.itemName || o.psi_name || o.name || "",
+      name: o.itemName || o.psi_name || o.name || "",
+    })
+  );
+}
+
 async function fetchColorChartForDate(overrideDate = null) {
+  if (isSheetCuttingEntry.value) {
+    return fetchSheetCuttingOrdersForDate(overrideDate);
+  }
   if (isLaminationUnit(filterUnit.value || headerUnit.value)) {
     return fetchLaminationOrdersForDate(overrideDate);
   }
@@ -8216,6 +10060,34 @@ async function loadBayOptions() {
   }
 }
 
+async function loadBoraOptions() {
+  try {
+    const list = await frappe.db.get_list("Bora Packing", {
+      fields: ["name", "item_code", "item_name", "bora_size", "weight_per_bora"],
+      limit: 500,
+      order_by: "item_code asc",
+    });
+    boraOptions.value = Array.isArray(list) ? list : [];
+  } catch (e) {
+    console.warn("loadBoraOptions", e);
+    boraOptions.value = [];
+  }
+}
+
+async function loadPolybagSizeOptions() {
+  try {
+    const list = await frappe.db.get_list("Polybag Size", {
+      fields: ["name", "item_code", "item_name"],
+      limit: 500,
+      order_by: "item_code asc",
+    });
+    polybagSizeOptions.value = Array.isArray(list) ? list : [];
+  } catch (e) {
+    console.warn("loadPolybagSizeOptions", e);
+    polybagSizeOptions.value = [];
+  }
+}
+
 function onBaySelectFocus() {
   if (!bayOptions.value.length) {
     void loadBayOptions();
@@ -8296,6 +10168,11 @@ async function activateSelectedUnit(options = {}) {
     await refreshShiftSession();
   }
   await loadBayOptions();
+  if (isSheetCuttingEntry.value) {
+    await loadBoraOptions();
+  } else {
+    await loadPolybagSizeOptions();
+  }
   scheduleAutosave();
 }
 
@@ -8521,7 +10398,14 @@ function rebuildSelectedEntriesFromResume(jobSelections, options = {}) {
 
 async function backfillSessionSprLabelTypes() {
   const entries = Object.entries(sessionSprs.value || {});
-  const missing = entries.filter(([, s]) => s?.spr_name && !s?.label_type);
+  const missing = entries.filter(
+    ([, s]) =>
+      s?.spr_name &&
+      (!s?.label_type ||
+        !(s?.packing || s?.custom_packing) ||
+        !s?.custom_polybag_consumption ||
+        !s?.custom_insert_core_consumption)
+  );
   if (!missing.length) {
     return;
   }
@@ -8531,13 +10415,25 @@ async function backfillSessionSprLabelTypes() {
     missing.map(async ([ppId, s]) => {
       try {
         const headers = await gsmSprHeaders([s.spr_name]);
-        const lt = headers[s.spr_name]?.label_type || headers[s.spr_name]?.custom_label;
-        if (lt) {
-          next[ppId] = { ...s, pp_id: ppId, label_type: lt };
+        const h = headers[s.spr_name] || {};
+        const lt = h.label_type || h.custom_label;
+        const packing = h.packing || h.custom_packing || "";
+        const polybag = h.custom_polybag_consumption || "";
+        const insertCore = h.custom_insert_core_consumption || "";
+        if (lt || packing || polybag || insertCore) {
+          next[ppId] = {
+            ...s,
+            pp_id: ppId,
+            label_type: lt || s.label_type || "",
+            packing: packing || s.packing || "",
+            custom_packing: packing || s.custom_packing || "",
+            custom_polybag_consumption: polybag || s.custom_polybag_consumption || "",
+            custom_insert_core_consumption: insertCore || s.custom_insert_core_consumption || "",
+          };
           changed = true;
         }
       } catch (e) {
-        console.warn("label backfill", ppId, e);
+        console.warn("label/packing backfill", ppId, e);
       }
     })
   );
@@ -8572,6 +10468,12 @@ function enrichRollLinesDisplayMeta() {
     if (!row.party_code && meta.orderCode) {
       row.party_code = meta.orderCode;
     }
+    if (!row.design_code && meta.designCode) {
+      row.design_code = meta.designCode;
+    }
+    if (!row.design_name && meta.designName) {
+      row.design_name = meta.designName;
+    }
   }
 }
 
@@ -8585,51 +10487,124 @@ function applyResumePayload(msg, options = {}) {
     return 0;
   }
   const sprMap = {};
+  const forceClear = { ...forceNewSprByPp.value };
   for (const s of msg.session_sprs || []) {
     const ppId = s.pp_id || s.ppId;
-    if (ppId && s.spr_name) {
-      sprMap[ppId] = {
-        pp_id: ppId,
-        spr_name: s.spr_name,
-        order_code: s.order_code || "",
-        label_type: s.label_type || "",
-        is_trial: cint(s.is_trial) ? 1 : 0,
-      };
+    if (!ppId || !s.spr_name) {
+      continue;
+    }
+    const ds = cint(s.docstatus);
+    const submitted = ds === 1 || (!!cint(s.submitted) && ds !== 0);
+    const incoming = {
+      pp_id: ppId,
+      spr_name: s.spr_name,
+      order_code: s.order_code || "",
+      label_type: s.label_type || "",
+      packing: s.packing || s.custom_packing || "",
+      custom_packing: s.custom_packing || s.packing || "",
+      custom_polybag_consumption: s.custom_polybag_consumption || "",
+      custom_insert_core_consumption: s.custom_insert_core_consumption || "",
+      is_trial: cint(s.is_trial) ? 1 : 0,
+      docstatus: submitted ? 1 : 0,
+      submitted,
+    };
+    const prev = sprMap[ppId];
+    // Prefer draft over submitted when the same PP has both (New SPR after partial submit).
+    if (!prev) {
+      sprMap[ppId] = incoming;
+    } else if (prev.submitted && !incoming.submitted) {
+      sprMap[ppId] = incoming;
+    } else if (!prev.submitted && incoming.submitted) {
+      // keep existing draft
+    } else if (!prev.submitted && !incoming.submitted) {
+      // keep first draft (server lists drafts first)
+    } else {
+      sprMap[ppId] = incoming;
+    }
+    if (!incoming.submitted) {
+      delete forceClear[ppId];
+    } else {
+      // Mark after sessionSprs merge — rem check uses board quota.
+      forceClear[ppId] = true;
     }
   }
   if (Object.keys(sprMap).length) {
-    sessionSprs.value = { ...sessionSprs.value, ...sprMap };
+    // Prefer incoming draft over any stale submitted binding already in the session.
+    const merged = { ...sessionSprs.value };
+    for (const [ppId, row] of Object.entries(sprMap)) {
+      const cur = merged[ppId];
+      if (!cur || (cur.submitted && !row.submitted) || cur.spr_name === row.spr_name) {
+        merged[ppId] = row;
+      } else if (!cur.submitted && row.submitted) {
+        // keep current draft
+      } else {
+        merged[ppId] = row;
+      }
+    }
+    sessionSprs.value = merged;
   }
+  // Keep force-new only when submitted + rem shafts; drop when draft already bound.
+  for (const ppId of Object.keys(forceClear)) {
+    if (draftSprNameForPp(ppId) || !ppHasRemainingQuota(ppId)) {
+      delete forceClear[ppId];
+    }
+  }
+  forceNewSprByPp.value = forceClear;
+  void syncSessionSprDocstatuses();
   const serverRows = (msg.roll_lines || []).map((r, idx) => {
     const isMix = !!cint(r.is_mix_roll_row);
     const hasMixProduction =
       sprFlt(r.produced_length_mtrs) > 0 &&
       sprNormalizeGrossWeightInput(r.gross_weight) > 0;
-    return {
+    const isBundle = !!cint(r.is_bundle_row);
+    const sprSubmitted = Number(r.spr_docstatus) === 1 || !!cint(r.spr_submitted);
+    const rawJobTag = _cstr(r.job_tag || r.job || "");
+    const row = {
       ...r,
       ...normalizeSpiDiameterCbm(r),
       gross_weight: r.gross_weight != null && r.gross_weight !== "" ? String(r.gross_weight) : "",
       produced_length_mtrs: sprWholeMtrs(r.produced_length_mtrs),
+      job_tag: rawJobTag.includes("::") ? rawJobTag : _cstr(r.job_tag || ""),
+      job_id: humanJobIdFromTag(r.job_id || rawJobTag) || r.job_id || "",
+      custom_sheet_size: r.custom_sheet_size || r.sheet_size || "",
+      custom_pcs_per_bundle: cint(r.custom_pcs_per_bundle) || 0,
+      custom_bundle_per_bora: cint(r.custom_bundle_per_bora) || 0,
+      custom_total_pcs: sprFlt(r.custom_total_pcs) || sprFlt(r.custom_total_produced_sheets) || 0,
+      custom_bora: r.custom_bora || "",
+      custom_bora_size: r.custom_bora_size || "",
+      custom_weight_per_bora: sprFlt(r.custom_weight_per_bora) || 0,
       _id: r._id || `resume-${idx}-${Date.now()}`,
-      creation_seq: cint(r.creation_seq) || rollBatchSuffix(r.batch_no) || idx + 1,
-      is_bundle_row: !!cint(r.is_bundle_row),
+      creation_seq: cint(r.creation_seq) || (!isBundle ? rollBatchSuffix(r.batch_no) : 0) || idx + 1,
+      is_bundle_row: isBundle,
       is_wasted: !!cint(r.is_wasted),
       is_mix_roll_row: isMix,
       custom_unit: r.custom_unit || (isMix ? headerUnit.value : "") || "",
       planned_qty: isMix ? 0 : r.planned_qty,
-      row_readonly: !!cint(r.row_readonly),
-      row_locked: isMix
-        ? hasMixProduction && !!cint(r.row_locked)
-        : r.row_locked != null
-          ? !!cint(r.row_locked)
-          : true,
+      spr_docstatus: Number(r.spr_docstatus || 0),
+      spr_submitted: sprSubmitted ? 1 : 0,
+      row_readonly: sprSubmitted || !!cint(r.row_readonly),
+      row_locked: sprSubmitted
+        ? true
+        : isMix
+          ? hasMixProduction && !!cint(r.row_locked)
+          : r.row_locked != null
+            ? !!cint(r.row_locked)
+            : true,
       row_ready_for_print: isMix
         ? hasMixProduction && !!cint(r.row_ready_for_print)
         : r.row_ready_for_print != null
           ? !!cint(r.row_ready_for_print)
           : !cint(r.is_wasted),
     };
+    if (!(sprFlt(row.custom_total_pcs) > 0)) {
+      recalcSheetCuttingTotalPcs(row);
+    }
+    if (isBundle) {
+      syncBundleCreationSeqFromChildren(row);
+    }
+    return row;
   });
+  serverRows.forEach(bindSavedCoreType);
   if (merge && rollLines.value.length) {
     const serverByKey = new Map();
     for (const sr of serverRows) {
@@ -8664,7 +10639,51 @@ function applyResumePayload(msg, options = {}) {
         }
         continue;
       }
-      if (local.row_locked || local.is_wasted) {
+      if (local.is_wasted) {
+        continue;
+      }
+      // Locked bundle rows: keep pack fields + serial if session sync briefly omits them.
+      if (local.row_locked && local.is_bundle_row && k && serverByKey.has(k)) {
+        const sr = serverByKey.get(k);
+        sr.is_bundle_row = true;
+        if (!(sr.child_roll_batches || []).length && (local.child_roll_batches || []).length) {
+          sr.child_roll_batches = local.child_roll_batches;
+        }
+        if (!_cstr(sr.roll_numbers) && _cstr(local.roll_numbers)) {
+          sr.roll_numbers = local.roll_numbers;
+        }
+        syncBundleCreationSeqFromChildren(sr);
+        if (!(cint(sr.creation_seq) > 0)) {
+          sr.creation_seq = Math.max(cint(local.creation_seq), cint(sr.creation_seq));
+        }
+        if (!(sprFlt(sr.custom_diameter_inches) > 0) && sprFlt(local.custom_diameter_inches) > 0) {
+          sr.custom_diameter_inches = local.custom_diameter_inches;
+          sr.custom_cbm_cubic_meters =
+            local.custom_cbm_cubic_meters || sr.custom_cbm_cubic_meters;
+        }
+        if (!_cstr(sr.core_type || sr.custom_core_type) && _cstr(local.core_type || local.custom_core_type)) {
+          sr.core_type = local.core_type || local.custom_core_type;
+          sr.custom_core_type = sr.core_type;
+          bindSavedCoreType(sr);
+          syncCoreTypeWeight(sr);
+        }
+        if (!_cstr(sr.custom_bay) && _cstr(local.custom_bay)) {
+          sr.custom_bay = local.custom_bay;
+        }
+        if (!_cstr(sr.custom_core_width_mm) && _cstr(local.custom_core_width_mm)) {
+          sr.custom_core_width_mm = local.custom_core_width_mm;
+        }
+        continue;
+      }
+      if (local.row_locked) {
+        continue;
+      }
+      const localId = _cstr(local._id);
+      if (
+        localId &&
+        (local.is_bundle_row || local.bundle_pending) &&
+        consumedPendingBundleIds.value.includes(localId)
+      ) {
         continue;
       }
       if (!k || serverByKey.has(k)) {
@@ -8793,6 +10812,11 @@ async function bootstrapFromServerSession(options = {}) {
     setupGsmLiveSync();
     await loadMixRollCandidates();
     await loadBayOptions();
+    if (isSheetCuttingEntry.value) {
+      await loadBoraOptions();
+    } else {
+      await loadPolybagSizeOptions();
+    }
     return true;
   } catch (e) {
     console.warn("bootstrap session", e);
@@ -8979,6 +11003,11 @@ async function refreshShiftSession() {
       await resumeActiveShiftFromServer({ quiet: true });
     }
     await loadBayOptions();
+    if (isSheetCuttingEntry.value) {
+      await loadBoraOptions();
+    } else {
+      await loadPolybagSizeOptions();
+    }
   } catch (e) {
     console.warn("shift session", e);
     applyShiftSessionHydration(null);
@@ -9025,6 +11054,11 @@ async function startShift() {
     }
     await loadShiftStatusForDate();
     await loadBayOptions();
+    if (isSheetCuttingEntry.value) {
+      await loadBoraOptions();
+    } else {
+      await loadPolybagSizeOptions();
+    }
     scheduleAutosave();
     showShiftOpenDialog.value = false;
     shiftReopenReason.value = "";
@@ -9090,10 +11124,32 @@ function applyShiftWisePrefill(doctype, opts) {
   });
 }
 
+function shiftReportDoctypeForPage() {
+  if (isFlexoEntry.value) return "Flexo Printing - Shift Report";
+  if (isSlittingEntry.value) return "Slitting - Shift Report";
+  if (isLaminationMode.value || isLaminationEntryPage.value) return "Lamination - Shift Report";
+  if (isRewindingEntry.value) return "Rewinding - Shift Report";
+  if (isSheetCuttingEntry.value) return "Sheet Cutting - Shift Report";
+  return "Fabric - Shift Report";
+}
+
 function redirectToShiftWise(redirect) {
   const payload = redirect || {};
   const opts = payload.route_options || {};
-  const doctype = payload.doctype || "Shift Wise Production Entry";
+  const pageDt = shiftReportDoctypeForPage();
+  let doctype = payload.doctype || pageDt;
+  // Always prefer the process page's Shift Report (Flexo → Flexo Printing - Shift Report).
+  if (pageDt && doctype !== pageDt) {
+    doctype = pageDt;
+  }
+  // Retired alias — never open as a Page/DocType.
+  if (
+    !doctype ||
+    doctype === "Shift Wise Production Entry" ||
+    String(doctype).toLowerCase().replace(/\s+/g, "-") === "shift-wise-production-entry"
+  ) {
+    doctype = pageDt || "Fabric - Shift Report";
+  }
   frappe.route_options = { ...opts };
   const afterRoute = () => {
     setTimeout(() => applyShiftWisePrefill(doctype, opts), 350);
@@ -9106,9 +11162,53 @@ function redirectToShiftWise(redirect) {
   }
 }
 
+function gsmShiftEndDate(shiftName, runDateStr) {
+  const day = String(runDateStr || "").slice(0, 10);
+  const parts = day.split("-").map((n) => Number(n));
+  if (parts.length < 3 || parts.some((n) => !n)) {
+    return null;
+  }
+  const [year, month, date] = parts;
+  const end = new Date(year, month - 1, date, 18, 0, 0, 0);
+  if (String(shiftName || "") === "Night Shift") {
+    end.setHours(6, 0, 0, 0);
+    end.setDate(end.getDate() + 1);
+  }
+  return end;
+}
+
+function currentShiftReminderSlot(now = new Date()) {
+  if (!shiftOpened.value) {
+    return null;
+  }
+  const opener = _cstr(shiftSession.value?.opened_by);
+  const me = _cstr(frappe.session?.user);
+  if (!opener || !me || opener !== me) {
+    return null;
+  }
+  const end = gsmShiftEndDate(
+    shiftSession.value?.shift || shift.value,
+    shiftSession.value?.run_date || runDate.value
+  );
+  if (!end || now.getTime() < end.getTime()) {
+    return null;
+  }
+  const minutesPast = Math.floor((now.getTime() - end.getTime()) / 60000);
+  return Math.floor(minutesPast / 30);
+}
+
+function refreshShiftCloseReminder() {
+  const slot = currentShiftReminderSlot();
+  if (slot == null || shiftReminderDismissedSlot === slot) {
+    showShiftReminder.value = false;
+    return;
+  }
+  showShiftReminder.value = true;
+}
+
 function dismissShiftReminder() {
+  shiftReminderDismissedSlot = currentShiftReminderSlot();
   showShiftReminder.value = false;
-  shiftReminderDismissedAt = Date.now();
 }
 
 function closeShiftFromReminder() {
@@ -9117,34 +11217,20 @@ function closeShiftFromReminder() {
 }
 
 function stopShiftReminderTimers() {
-  if (shiftReminderTimer) {
-    clearTimeout(shiftReminderTimer);
-    shiftReminderTimer = null;
-  }
   if (shiftReminderInterval) {
     clearInterval(shiftReminderInterval);
     shiftReminderInterval = null;
   }
+  shiftReminderDismissedSlot = null;
   showShiftReminder.value = false;
 }
 
 function startShiftReminderTimers() {
-  stopShiftReminderTimers();
-  const thirtyMin = 30 * 60 * 1000;
-  shiftReminderTimer = setTimeout(() => {
-    if (shiftOpened.value) {
-      showShiftReminder.value = true;
-    }
-  }, thirtyMin);
-  shiftReminderInterval = setInterval(() => {
-    if (!shiftOpened.value) {
-      return;
-    }
-    const sinceDismiss = Date.now() - shiftReminderDismissedAt;
-    if (sinceDismiss >= thirtyMin) {
-      showShiftReminder.value = true;
-    }
-  }, thirtyMin);
+  refreshShiftCloseReminder();
+  if (shiftReminderInterval) {
+    return;
+  }
+  shiftReminderInterval = setInterval(refreshShiftCloseReminder, 15000);
 }
 
 async function closeShift() {
@@ -9164,16 +11250,23 @@ async function closeShift() {
         shift: shift.value,
         unit: headerUnit.value,
         session_sprs: shiftSessionSprList.value,
+        board_slug: BOARD_SLUG.value || "",
+        process_scope: processScopeKey.value || "",
       },
     });
     const errors = validation.message?.errors || [];
     if (errors.length) {
-      frappe.msgprint(errors.join("<br>"));
+      frappe.msgprint({
+        title: __("Cannot close shift"),
+        indicator: "orange",
+        message: errors.join("<br>"),
+      });
       return;
     }
+    const shiftReportDt = shiftReportDoctypeForPage();
     await new Promise((resolve, reject) => {
       frappe.confirm(
-        __("Close shift? This will clear GSM entries and open Shift Wise Production Entry."),
+        __("Close shift? This will clear entries and open {0}.", [shiftReportDt]),
         () => resolve(),
         () => reject(new Error("cancelled"))
       );
@@ -9188,6 +11281,8 @@ async function closeShift() {
         operator: operator.value,
         supervisor: supervisor.value,
         coordinator: coordinator.value,
+        process_scope: processScopeKey.value || "",
+        board_slug: BOARD_SLUG.value || "",
       },
     });
     const nextShift = res.message?.next_shift;
@@ -9494,7 +11589,27 @@ async function loadCoreWidthOptions() {
         width_mm: sprFlt(r.width_mm) || 1600,
         core_inch: sprFlt(r.core_inch) || 0,
         base_weight_kgs: sprFlt(r.base_weight_kgs) || 0,
+        is_insert_core: cint(r.is_insert_core) ? 1 : 0,
+        types: (r.types || []).map((t) => ({
+          value: t.value || "",
+          label: t.label || "",
+          dia: t.dia || "",
+          core_type: t.core_type || "",
+          item_code: t.item_code || "",
+          item_name: t.item_name || "",
+          base_weight_kgs: sprFlt(t.base_weight_kgs) || 0,
+        })),
       }));
+      (rollLines.value || []).forEach((row) => {
+        bindSavedCoreType(row);
+        if (row.insert_core_type || row.custom_insert_core_type) {
+          const picked = selectedInsertCoreType(row);
+          if (picked) {
+            row.insert_core_type = picked.value;
+            row.custom_insert_core_type = picked.value;
+          }
+        }
+      });
     }
   } catch (e) {
     console.warn("core width options", e);
@@ -9724,18 +11839,40 @@ function _sprNotCreatedMsg(action) {
   frappe.msgprint(__("First click Create SPR, then click {0}.", [action]));
 }
 
-function guardedAddRollRow() {
+async function guardedAddRollRow() {
   if (freezeGsmAddRow.value) { frappe.msgprint(__("Add Roll Row is disabled for your access.")); return; }
   if (mixSprReady.value && !selectedEntries.value.length) {
     if (mixRollBusy.value) return;
     addMixRollRow();
     return;
   }
-  if (!sprCreatedForSession.value) { _sprNotCreatedMsg("Add Roll Row"); return; }
+  if (!sprCreatedForSession.value) {
+    const ppIds = [...new Set(selectedEntries.value.map((e) => e.ppId).filter(Boolean))];
+    const need = ppIds.filter((ppId) => ppNeedsNewSpr(ppId));
+    if (need.length) {
+      for (const ppId of need) {
+        flagForceNewSprForPartialSubmit(ppId);
+      }
+      const ok = await createSprs({ ppIds: need });
+      if (!ok || !sprCreatedForSession.value) {
+        _sprNotCreatedMsg("Add Roll Row");
+        return;
+      }
+    } else {
+      _sprNotCreatedMsg("Add Roll Row");
+      return;
+    }
+  }
   if (!canAddRow.value || addRollInProgress.value) {
     if (mixSprReady.value && selectedEntries.value.length) {
       addRollRow();
       return;
+    }
+    if (!canAddRow.value) {
+      frappe.msgprint(
+        addRollDisabledHint.value ||
+          __("Cannot add roll row right now. Check shift, SPR, and job roll limit.")
+      );
     }
     return;
   }
@@ -9826,7 +11963,7 @@ async function addLaminationRollRowsViaSpr() {
   }
 }
 
-async function addSlittingBundleRow() {
+async function addSheetCuttingRollRowsViaSpr() {
   if (!selectionLocked.value) {
     frappe.msgprint(__("Confirm and lock your order selection first."));
     return;
@@ -9834,6 +11971,60 @@ async function addSlittingBundleRow() {
   if (!selectedSessionSprList.value.length) {
     frappe.msgprint(__("Click Create SPRs before adding roll rows."));
     return;
+  }
+  const target = await resolveLaminationSprTarget();
+  if (!target?.spr_name) {
+    return;
+  }
+  const sprName = target.spr_name;
+
+  // Same as SPR Bundle Create Entry: one click appends roll lines from Bundle Calculation.
+  // exact_roll_lines=1 → one row per click (like lamination Add Roll Row).
+  frappe.dom.freeze(__("Adding sheet cutting roll line…"));
+  try {
+    const r = await frappe.call({
+      method:
+        "production_entry.production_planning.unified_production_entry_api.gsm_sheet_cutting_add_roll_rows",
+      args: {
+        spr_name: sprName,
+        exact_roll_lines: 1,
+      },
+    });
+    const added = cint(r.message?.added || r.message?.roll_lines_added || 1);
+    frappe.show_alert({
+      message: __("Added {0} roll line on {1}", [added, sprName]),
+      indicator: "green",
+    });
+    await refreshSessionFromServer({ quiet: true, merge: true });
+    await fetchOrders();
+  } catch (e) {
+    console.error(e);
+    const msg =
+      e?.message ||
+      e?.exc ||
+      (typeof e === "string" ? e : "") ||
+      __("Could not add roll line to Shaft Production Run.");
+    frappe.msgprint(msg);
+  } finally {
+    frappe.dom.unfreeze();
+  }
+}
+
+async function addSlittingBundleRow() {
+  if (!selectionLocked.value) {
+    frappe.msgprint(__("Confirm and lock your order selection first."));
+    return;
+  }
+  if (!selectedSessionSprList.value.length) {
+    const ppIds = [...new Set(selectedEntries.value.map((e) => e.ppId).filter(Boolean))];
+    for (const ppId of ppIds) {
+      flagForceNewSprForPartialSubmit(ppId);
+    }
+    const ok = await createSprs({ ppIds: ppIds.filter((id) => ppNeedsNewSpr(id) || !draftSprNameForPp(id)) });
+    if (!ok || !selectedSessionSprList.value.length) {
+      frappe.msgprint(__("Click Create SPRs before adding roll rows."));
+      return;
+    }
   }
   const target = await resolveLaminationSprTarget();
   const ppId = target?.pp_id || target?.ppId;
@@ -9870,6 +12061,16 @@ async function addRollRow() {
     addRollInProgress.value = true;
     try {
       await addSlittingBundleRow();
+    } finally {
+      addRollInProgress.value = false;
+    }
+    return;
+  }
+  // Sheet cutting: same as SPR Bundle Create Entry (no shaft jobs — Bundle Calculation)
+  if (isSheetCuttingEntry.value) {
+    addRollInProgress.value = true;
+    try {
+      await addSheetCuttingRollRowsViaSpr();
     } finally {
       addRollInProgress.value = false;
     }
@@ -9933,7 +12134,13 @@ async function addRollRow() {
     saveStatus.value = "Creating SPR for this order…";
     const sprName = await ensureSprForPp(job.pp_id);
     if (!sprName) {
-      frappe.msgprint(__("Could not create SPR for this order. Click Create SPR for new order, then add the row again."));
+      frappe.msgprint(
+        __(
+          sessionSprIsSubmitted(job.pp_id)
+            ? "This order's SPR is already submitted. For extra rolls use Manual Job."
+            : "Could not create SPR for this order. Click Create SPR, then add the row again."
+        )
+      );
       return;
     }
   }
@@ -9963,77 +12170,131 @@ async function addRollRow() {
     frappe.msgprint(__("This job has no shaft widths."));
     return;
   }
-  const addPlan = nextShaftAddPlan(job, shaftWidths);
-  const addWidths = addPlan.widths;
+  let addPlan = nextShaftAddPlan(job, shaftWidths);
+  let addWidths = addPlan.widths || [];
+  // Extra safety: if plan said bundle-only / empty but packs already exist without
+  // their matching direct width (82"), force one direct add.
   if (!addWidths.length) {
-    frappe.msgprint(__("This shaft already has a row for every width."));
+    const owed = missingDirectWidthAdds(job, shaftWidths);
+    if (owed.length) {
+      addPlan = {
+        shaftNo: addPlan.shaftNo || currentShaftNoForJob(job) || 1,
+        widths: [owed[0]],
+        bundleOnly: false,
+      };
+      addWidths = addPlan.widths;
+    }
+  }
+  if (!addWidths.length) {
+    if (addPlan.bundleOnly) {
+      const bw = sprFlt(addPlan.bundleWidth || 0);
+      frappe.msgprint(
+        bw > 0
+          ? __("Remaining {0}\" rolls for this shaft use Bundle Packaging (not Add Roll Row).", [bw])
+          : __("Remaining pack rolls for this shaft use Bundle Packaging (not Add Roll Row).")
+      );
+    } else {
+      frappe.msgprint(__("This shaft already has a row for every width."));
+    }
     return;
   }
-  const shaftFit = shaftWidthsFitQuota(job, addWidths);
-  if (!shaftFit.ok && shaftFit.reason === "width") {
-    frappe.confirm(
-      __("Width {0}\" is full ({1}/{2}) — use Manual Job. Open Manual Job now?", [
-        shaftFit.widthInch,
-        shaftFit.current,
-        shaftFit.max || job.max_rolls,
-      ]),
-      async () => {
-        const ctx = toolsContext.value;
-        if (ctx) {
-          await gsmOpenManualJob(
-            ctx.ppId,
-            ctx.planningNames,
-            headerUnit.value,
-            runDate.value,
-            shift.value,
-            () => Promise.all([fetchOrders(), loadJobBoard()])
-          );
-        }
-      }
+  const created = await createRollRowsForWidths(job, addWidths, addPlan.shaftNo);
+  if (created?.length) {
+    frappe.show_alert({
+      message: __("Added {0} roll row(s) for this shaft.", [created.length]),
+      indicator: "green",
+    });
+  } else {
+    frappe.msgprint(
+      __("Could not add the {0}\" balance roll. Check width quota or try Manual Job.", [
+        addWidths[0],
+      ])
     );
-    return;
+  }
+  } finally {
+    addRollInProgress.value = false;
+  }
+}
+
+/** Create individual roll rows for the given widths on a shaft (shared by Add Roll + post-bundle balance). */
+async function createRollRowsForWidths(job, addWidths, shaftNo, opts = {}) {
+  const widths = (addWidths || []).map((w) => sprFlt(w)).filter((w) => w > 0);
+  if (!job || !widths.length) {
+    return [];
+  }
+  const jobId = job.job_id;
+  const shaftFit = shaftWidthsFitQuota(job, widths);
+  if (!shaftFit.ok && shaftFit.reason === "width") {
+    if (!opts.silent) {
+      frappe.confirm(
+        __("Width {0}\" is full ({1}/{2}) — use Manual Job. Open Manual Job now?", [
+          shaftFit.widthInch,
+          shaftFit.current,
+          shaftFit.max || job.max_rolls,
+        ]),
+        async () => {
+          const ctx = toolsContext.value;
+          if (ctx) {
+            await gsmOpenManualJob(
+              ctx.ppId,
+              ctx.planningNames,
+              headerUnit.value,
+              runDate.value,
+              shift.value,
+              () => Promise.all([fetchOrders(), loadJobBoard()])
+            );
+          }
+        }
+      );
+    }
+    return [];
   }
   if (!shaftFit.ok) {
-    frappe.confirm(
-      __("Job roll limit reached ({0}/{1}) — use Manual Job. Open Manual Job now?", [
-        effectiveJobRollCount(job),
-        job.max_rolls,
-      ]),
-      async () => {
-        const ctx = toolsContext.value;
-        if (ctx) {
-          await gsmOpenManualJob(
-            ctx.ppId,
-            ctx.planningNames,
-            headerUnit.value,
-            runDate.value,
-            shift.value,
-            () => Promise.all([fetchOrders(), loadJobBoard()])
-          );
+    if (!opts.silent) {
+      frappe.confirm(
+        __("Job roll limit reached ({0}/{1}) — use Manual Job. Open Manual Job now?", [
+          effectiveJobRollCount(job),
+          job.max_rolls,
+        ]),
+        async () => {
+          const ctx = toolsContext.value;
+          if (ctx) {
+            await gsmOpenManualJob(
+              ctx.ppId,
+              ctx.planningNames,
+              headerUnit.value,
+              runDate.value,
+              shift.value,
+              () => Promise.all([fetchOrders(), loadJobBoard()])
+            );
+          }
         }
-      }
-    );
-    return;
+      );
+    }
+    return [];
   }
   const baseLine = firstPtLineForPp(job.pp_id, job.gsm, jobId);
   if (!baseLine) {
-    frappe.msgprint(__("No planning line found for this order."));
-    return;
+    if (!opts.silent) {
+      frappe.msgprint(__("No planning line found for this order."));
+    }
+    return [];
   }
   lastAddRollJobKey.value = entryKeyJob(job.pp_id, jobId);
   const srcBase = baseLine.source || {};
   const isManualJob = !!job.is_manual;
-  const shaftNo = addPlan.shaftNo;
   const meta = orderMetaForPp(job.pp_id);
-  const batches = await previewNextBatch(job.pp_id, addWidths.length);
+  const batches = await previewNextBatch(job.pp_id, widths.length);
   const batchList = Array.isArray(batches) ? batches : [batches];
-  if (batchList.length < addWidths.length || batchList.some((b) => !b?.batch_no)) {
-    frappe.msgprint(__("Could not assign a unique batch number. Try again."));
-    return;
+  if (batchList.length < widths.length || batchList.some((b) => !b?.batch_no)) {
+    if (!opts.silent) {
+      frappe.msgprint(__("Could not assign a unique batch number. Try again."));
+    }
+    return [];
   }
   const created = [];
-  for (let i = 0; i < addWidths.length; i += 1) {
-    const widthInch = addWidths[i];
+  for (let i = 0; i < widths.length; i += 1) {
+    const widthInch = widths[i];
     const line = {
       ...baseLine,
       ppId: job.pp_id,
@@ -10084,14 +12345,21 @@ async function addRollRow() {
       roll_no: batch.roll_no || "",
       width_inch: line.width_inch,
       meter_roll: ordLen,
-      produced_length_mtrs: "",
+      // Prefill ordered length so Save Row is not blocked on empty Produced Length.
+      produced_length_mtrs: ordLen > 0 ? ordLen : "",
       produced_gsm: 0,
       net_weight: 0,
       gross_weight: "",
       planned_qty: sprFlt(extras.planned_qty),
       uom: src.uom || src.stock_uom || "Kg",
-      custom_core_width_mm: coreItem,
+      custom_core_width_mm: coreItem || pickCoreForFabricWidth(line.width_inch, ""),
+      custom_insert_core: 0,
+      custom_insert_core_width_mm: "",
+      insert_core_type: "",
+      custom_insert_core_type: "",
+      custom_insert_core_base_weight_kgs: 0,
       custom_polybag_kgs: extras.custom_polybag_kgs || 0,
+      custom_polybag_size: extras.custom_polybag_size || "",
       custom_diameter_inches: "",
       custom_cbm_cubic_meters: "",
       custom_bay: "",
@@ -10108,15 +12376,54 @@ async function addRollRow() {
     newRow.planned_qty = newRecalc.planned_qty;
     created.push(newRow);
   }
-  rollLines.value = sortRollLinesLifo([...created, ...rollLines.value]);
-  scheduleAutosave();
-  frappe.show_alert({
-    message: __("Added {0} roll row(s) for this shaft.", [created.length]),
-    indicator: "green",
-  });
-  } finally {
-    addRollInProgress.value = false;
+  if (created.length) {
+    rollLines.value = sortRollLinesLifo([...created, ...rollLines.value]);
+    scheduleAutosave();
   }
+  return created;
+}
+
+/** After Bundle Packaging for e.g. 2", auto-create the remaining direct widths (48"/82") on that shaft. */
+async function fillBalanceShaftRowsAfterBundle(bundleRow) {
+  if (!bundleRow?.pp_id) {
+    return [];
+  }
+  const jid = String(bundleRow.job_id || bundleRow.job || "");
+  const rawJob =
+    jobBoardJobs.value.find((j) => j.pp_id === bundleRow.pp_id && String(j.job_id) === jid) ||
+    jobBoardJobs.value.find((j) => j.pp_id === bundleRow.pp_id);
+  if (!rawJob) {
+    return [];
+  }
+  const job = withLocalPendingQuota(rawJob);
+  const shaftWidths = shaftWidthsForJob(job);
+  if (!shaftWidths.length) {
+    return [];
+  }
+  let shaftNo = cint(bundleRow.custom_no_of_shaft || bundleRow.no_of_shaft || 0);
+  if (shaftNo <= 0) {
+    shaftNo = currentShaftNoForJob(job);
+    bundleRow.custom_no_of_shaft = shaftNo;
+  }
+  let direct = individualShaftAddWidths(unmatchedShaftWidths(shaftWidths, rowsOnJobShaft(job, shaftNo)));
+  // If shaft matching failed (bundle rows without shaft no), still owe leftover directs.
+  if (!direct.length) {
+    const owed = missingDirectWidthAdds(job, shaftWidths);
+    if (owed.length) {
+      direct = [owed[0]];
+    }
+  }
+  if (!direct.length) {
+    return [];
+  }
+  const created = await createRollRowsForWidths(job, direct, shaftNo, { silent: true });
+  if (created.length) {
+    frappe.show_alert({
+      message: __("Also added {0} balance roll(s) for this shaft.", [created.length]),
+      indicator: "green",
+    });
+  }
+  return created;
 }
 
 async function previewNextBatch(ppId, count = 1) {
@@ -10429,21 +12736,77 @@ function mergePendingRollLinesFromDraft() {
     if (ctx && ctx !== currentBatchContextKey()) {
       return;
     }
+    if (Array.isArray(draft.consumedPendingBundleIds) && draft.consumedPendingBundleIds.length) {
+      const mergedIds = new Set([
+        ...consumedPendingBundleIds.value,
+        ...draft.consumedPendingBundleIds.map((id) => _cstr(id)).filter(Boolean),
+      ]);
+      consumedPendingBundleIds.value = [...mergedIds];
+    }
     const pending = Array.isArray(draft.pendingRollLines) ? draft.pendingRollLines : [];
     if (!pending.length) {
       return;
     }
-    const have = new Set(
+    const haveBatch = new Set(
       rollLines.value.map((row) => String(row.batch_no || "").trim()).filter(Boolean)
     );
+    const haveIds = new Set(
+      rollLines.value.map((row) => _cstr(row._id)).filter(Boolean)
+    );
+    const consumed = new Set(consumedPendingBundleIds.value.map((id) => _cstr(id)).filter(Boolean));
     const extras = [];
     for (const row of pending) {
-      const batch = String(row.batch_no || "").trim();
-      if (batch && have.has(batch)) {
+      const rowId = _cstr(row._id);
+      if (rowId && (haveIds.has(rowId) || consumed.has(rowId))) {
         continue;
       }
+      const batch = String(row.batch_no || "").trim();
+      if (batch && haveBatch.has(batch)) {
+        continue;
+      }
+      // Empty-batch pending bundles were always re-added after Save Row (live sync).
+      // Skip when a locked bundle already covers the same pack on this PP.
+      if ((row.is_bundle_row || row.bundle_pending) && !batch) {
+        const pp = _cstr(row.pp_id);
+        const job = _cstr(row.job_id || row.job || "");
+        const pack = cint(row.pack_count || row.bundle_apply?.no_of_packaging || 0);
+        const len = sprWholeMtrs(row.produced_length_mtrs || row.bundle_apply?.produced_length_mtrs);
+        const gross = sprNormalizeGrossWeightInput(
+          row.gross_weight != null && row.gross_weight !== ""
+            ? row.gross_weight
+            : row.bundle_apply?.whole_gross_kg
+        );
+        const alreadySaved = rollLines.value.some((r) => {
+          if (!r?.is_bundle_row || !r.row_locked || _cstr(r.pp_id) !== pp) {
+            return false;
+          }
+          if (job && _cstr(r.job_id || r.job || "") && _cstr(r.job_id || r.job || "") !== job) {
+            return false;
+          }
+          if (pack && cint(r.pack_count) && cint(r.pack_count) !== pack) {
+            return false;
+          }
+          if (len > 0 && sprWholeMtrs(r.produced_length_mtrs) !== len) {
+            return false;
+          }
+          if (gross > 0 && Math.abs(sprNormalizeGrossWeightInput(r.gross_weight) - gross) > 0.05) {
+            return false;
+          }
+          return true;
+        });
+        if (alreadySaved) {
+          if (rowId && !consumed.has(rowId)) {
+            consumedPendingBundleIds.value = [...consumedPendingBundleIds.value, rowId];
+            consumed.add(rowId);
+          }
+          continue;
+        }
+      }
       if (batch) {
-        have.add(batch);
+        haveBatch.add(batch);
+      }
+      if (rowId) {
+        haveIds.add(rowId);
       }
       extras.push({
         ...row,
@@ -10490,8 +12853,13 @@ function persistDraft() {
       payload.sessionSprs = sessionSprs.value;
     }
     payload.pendingRollLines = rollLines.value.filter(
-      (row) => !row.row_locked && !row.spr_item_name && !row.is_wasted
+      (row) =>
+        !row.row_locked &&
+        !row.spr_item_name &&
+        !row.is_wasted &&
+        !consumedPendingBundleIds.value.includes(_cstr(row._id))
     );
+    payload.consumedPendingBundleIds = consumedPendingBundleIds.value.slice(-100);
     localStorage.setItem(STORAGE_KEY.value, JSON.stringify(payload));
     if (!saveStatus.value || saveStatus.value === "Saved locally") {
       saveStatus.value = "Draft saved";
@@ -10523,6 +12891,9 @@ function restoreDraft(options = {}) {
     }
     if (Array.isArray(d.dismissedMixSprs)) {
       dismissedMixSprs.value = d.dismissedMixSprs.filter(Boolean);
+    }
+    if (Array.isArray(d.consumedPendingBundleIds)) {
+      consumedPendingBundleIds.value = d.consumedPendingBundleIds.map((id) => _cstr(id)).filter(Boolean);
     }
     if (d.activeMixSpr && !dismissedMixSprs.value.includes(d.activeMixSpr)) {
       const mixUnit = _cstr(d.activeMixSprUnit || d.headerUnit || d.filterUnit || "");
@@ -10584,6 +12955,7 @@ function restoreDraft(options = {}) {
           }))
         );
         sessionSprs.value = d.sessionSprs || {};
+        void syncSessionSprDocstatuses();
       }
     } else {
       selectedEntries.value = [];
@@ -10732,6 +13104,7 @@ onUnmounted(() => {
   stopSubmitProgressTimer();
   teardownGsmLiveSync();
   teardownGsmSessionWatch();
+  destroyAddMixColourLinks();
 });
 </script>
 
@@ -11037,9 +13410,23 @@ onUnmounted(() => {
   display: flex;
   flex-wrap: wrap;
   gap: 6px 10px;
-  padding: 6px 0;
-  border-bottom: 1px solid #e0e7ff;
+  padding: 8px 10px;
+  margin-bottom: 6px;
+  border: 1px solid #e0e7ff;
+  border-radius: 8px;
   align-items: center;
+}
+.gpe-session-entry.gpe-session-pending {
+  background: #ffedd5;
+  border-color: #fdba74;
+}
+.gpe-session-entry.gpe-session-running {
+  background: #fef9c3;
+  border-color: #fde047;
+}
+.gpe-session-entry.gpe-session-completed {
+  background: #dcfce7;
+  border-color: #86efac;
 }
 .gpe-session-entry:last-of-type {
   border-bottom: none;
@@ -11259,13 +13646,34 @@ onUnmounted(() => {
   transition: border-color 0.15s, background 0.15s;
   overflow: hidden;
 }
+/* Progress fill: pending orange · running yellow · completed green */
+.gpe-job-card.gpe-job-pending {
+  background: #ffedd5;
+  border-color: #fdba74;
+}
+.gpe-job-card.gpe-job-running {
+  background: #fef9c3;
+  border-color: #fde047;
+}
+.gpe-job-card.gpe-job-completed {
+  background: #dcfce7;
+  border-color: #86efac;
+}
 .gpe-job-card:hover {
   border-color: #93c5fd;
-  background: #f8fafc;
+}
+.gpe-job-card.gpe-job-pending:hover {
+  background: #fed7aa;
+}
+.gpe-job-card.gpe-job-running:hover {
+  background: #fef08a;
+}
+.gpe-job-card.gpe-job-completed:hover {
+  background: #bbf7d0;
 }
 .gpe-job-card.selected {
   border-color: #3b82f6;
-  background: #eff6ff;
+  box-shadow: inset 0 0 0 1px #3b82f6;
 }
 .gpe-job-body {
   flex: 1;
@@ -12537,6 +14945,17 @@ onUnmounted(() => {
 .gpe-row-locked {
   background: #f0fdf4 !important;
 }
+/* Sheet Cutting: saved / locked roll — solid green (overrides GSM incomplete grey) */
+.gpe-grid tbody tr.gpe-row-saved,
+.gpe-grid tbody tr.gpe-row-saved td {
+  background: #6ee7b7 !important;
+  color: #064e3b;
+}
+/* Current rolls being entered (unlocked) — match Production Table "running" yellow */
+.gpe-grid tbody tr.gpe-row-entering,
+.gpe-grid tbody tr.gpe-row-entering td {
+  background: #fef9c3 !important;
+}
 .gpe-inp {
   width: 92px;
   min-height: 46px;
@@ -12776,6 +15195,18 @@ onUnmounted(() => {
   color: #0f172a;
   letter-spacing: -0.01em;
 }
+.gpe-shift-reminder {
+  width: min(560px, 94vw);
+}
+.gpe-shift-reminder h3 {
+  font-size: 22px;
+  line-height: 1.35;
+}
+.gpe-shift-reminder p {
+  font-size: 18px;
+  line-height: 1.45;
+  margin: 0 0 8px;
+}
 .gpe-add-roll-wizard {
   width: min(560px, 94vw);
 }
@@ -12835,11 +15266,35 @@ onUnmounted(() => {
   background: #f8fafc;
   color: #334155;
 }
+.gpe-add-mix-colour-link {
+  min-height: 34px;
+}
+.gpe-add-mix-colour-link .frappe-control {
+  margin-bottom: 0;
+}
+.gpe-add-mix-colour-link .form-group {
+  margin-bottom: 0;
+}
+.gpe-add-mix-colour-link input {
+  width: 100%;
+  padding: 7px 8px;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  background: #fff;
+  font-size: 13px;
+  font-weight: 700;
+  color: #0f172a;
+}
 .gpe-add-mix-roll-span2 {
   grid-column: 1 / -1;
 }
 .gpe-add-mix-roll-hint {
   font-weight: 600;
+  font-size: 11px;
+}
+.gpe-add-mix-roll-error {
+  color: #b91c1c;
+  font-weight: 700;
   font-size: 11px;
 }
 @media (max-width: 560px) {

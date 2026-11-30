@@ -34,6 +34,7 @@ from production_entry.production_planning.planning_doctypes import (
 
 WORKSPACE_PRODUCTION_ENTRY_DESK = "Production Entry Desk"
 WORKSPACE_PLANNING = "Planning"
+WORKSPACE_DESPATCH = "Despatch"
 
 
 def after_install():
@@ -46,6 +47,7 @@ def after_install():
 	_ensure_workspace_shows_production_queue()
 	_ensure_learning_page_on_workspace()
 	_ensure_planning_workspace()
+	_ensure_despatch_workspace()
 
 
 def after_migrate():
@@ -58,10 +60,19 @@ def after_migrate():
 	_ensure_workspace_shows_production_queue()
 	_ensure_learning_page_on_workspace()
 	_ensure_planning_workspace()
+	_ensure_despatch_workspace()
+	_ensure_login_branding()
 	_ensure_planning_line_unit_docfield_meta()
 	_ensure_parent_fabric_select_options()
 	_enable_planning_sheet_allow_import()
 	_warn_if_duplicate_scheduler_app()
+	# Permanent shields: assets map + Despatch Production-style UI (never abort migrate)
+	try:
+		from production_entry.production_planning.runtime_shields import apply_after_migrate_shields
+
+		apply_after_migrate_shields()
+	except Exception:
+		frappe.log_error(frappe.get_traceback(), "after_migrate.runtime_shields")
 
 
 def _ensure_board_access_child_doctypes_if_missing():
@@ -373,6 +384,36 @@ def _ensure_planning_workspace():
 		frappe.log_error(
 			frappe.get_traceback(),
 			"production_entry: ensure Planning workspace links",
+		)
+
+
+def _ensure_despatch_workspace():
+	"""Ensure Despatch workspace has Logistics Kanban and FG Stock Report."""
+	if frappe.flags.in_test:
+		return
+	try:
+		from production_entry.patches.ensure_despatch_workspace import execute as _ensure_despatch
+
+		_ensure_despatch()
+	except Exception:
+		frappe.log_error(
+			frappe.get_traceback(),
+			"production_entry: ensure Despatch workspace",
+		)
+
+
+def _ensure_login_branding():
+	"""Apply Jayashree login logo + hide email-link login."""
+	if frappe.flags.in_test:
+		return
+	try:
+		from production_entry.login_brand import ensure_login_branding
+
+		ensure_login_branding()
+	except Exception:
+		frappe.log_error(
+			frappe.get_traceback(),
+			"production_entry: ensure login branding",
 		)
 
 

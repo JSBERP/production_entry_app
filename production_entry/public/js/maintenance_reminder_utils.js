@@ -1,5 +1,12 @@
-/** Mesh / die tonnage thresholds (tons) for Production Table units 1–4. */
+/** Mesh / die tonnage cycle for Production Table units 1–4 (Workstation intervals). */
 
+export const DEFAULT_MAINTENANCE_INTERVAL_CYCLE = [
+  { maintenance_type: "Die Change", interval_tons: 30 },
+  { maintenance_type: "Mesh 1 Change", interval_tons: 30 },
+  { maintenance_type: "Mesh 2 Change", interval_tons: 30 },
+];
+
+/** @deprecated dual mesh/die map — kept for older callers; prefer Workstation cycle. */
 export const UNIT_MAINTENANCE_THRESHOLDS = {
   "Unit 1": { mesh: 30, die: 90 },
   "Unit 2": { mesh: 70, die: 210 },
@@ -8,6 +15,9 @@ export const UNIT_MAINTENANCE_THRESHOLDS = {
 };
 
 export const PRODUCTION_TABLE_REMINDER_UNITS = ["Unit 1", "Unit 2", "Unit 3", "Unit 4"];
+
+export const MAINTENANCE_TYPE_OPTIONS =
+  "Die Change\nMesh 1 Change\nMesh 2 Change\nMesh Change\nBreakdown - Partial\nBreakdown - Full\nEB Shutdown\nMachine Off";
 
 export function formatTons(value) {
   const n = parseFloat(value);
@@ -19,6 +29,13 @@ export function formatKg(value) {
   const n = parseFloat(value);
   if (!Number.isFinite(n)) return "0.00";
   return n.toFixed(2);
+}
+
+export function normalizeMaintenanceTypeLabel(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  if (s.toUpperCase() === "MESH CHANGE") return "Mesh 1 Change";
+  return s;
 }
 
 /** Same row eligibility rules as ProductionTable filteredData (for MTD target sum). */
@@ -123,30 +140,76 @@ export function computeMtdTargetKgByUnit(rows, month, normalizeUnitFn) {
 
 export function countMaintenanceLoggedInMonth(records, month, unit, reminderType, normalizeUnitFn) {
   const monthKey = String(month || "").slice(0, 7);
-  const want = String(reminderType || "").trim();
+  const want = normalizeMaintenanceTypeLabel(reminderType);
   return (records || []).filter((rec) => {
     if (normalizeUnitFn(rec.unit) !== unit) return false;
-    if (String(rec.maintenance_type || "").trim() !== want) return false;
+    if (normalizeMaintenanceTypeLabel(rec.maintenance_type) !== want) return false;
     const sd = String(rec.start_date || "").slice(0, 7);
     return sd === monthKey;
   }).length;
 }
 
-export function buildMaintenanceReminders(unitStats, month, maintenanceRecords, thresholds, normalizeUnitFn) {
+export function resolveUnitCycle(unit, cyclesByUnit) {
+  const fromApi = cyclesByUnit && cyclesByUnit[unit];
+  if (Array.isArray(fromApi) && fromApi.length) return fromApi;
+  return DEFAULT_MAINTENANCE_INTERVAL_CYCLE.map((r) => ({ ...r }));
+}
+
+export function buildDueMaintenanceSteps(cycle, currentTons) {
+  const steps = (cycle || []).filter(
+    (c) => parseFloat(c.interval_tons) > 0 && String(c.maintenance_type || "").trim()
+  );
+  if (!steps.length) return { due: [], nextStep: null };
+  const tons = parseFloat(currentTons) || 0;
+  const due = [];
+  let nextStep = null;
+  let cum = 0;
+  let level = 0;
+  const minInterval = Math.min(...steps.map((s) => parseFloat(s.interval_tons) || 0));
+  const maxSteps = Math.max(12, Math.floor(tons / (minInterval || 30)) + steps.length + 2);
+  while (level < maxSteps) {
+    let progressed = false;
+    for (const step of steps) {
+      const interval = parseFloat(step.interval_tons) || 0;
+      if (interval <= 0) continue;
+      progressed = true;
+      cum = Math.round((cum + interval) * 10000) / 10000;
+      level += 1;
+      const entry = {
+        level,
+        reminder_type: step.maintenance_type,
+        interval_tons: interval,
+        threshold_tons: cum,
+      };
+      if (tons + 1e-9 >= cum) {
+        due.push(entry);
+      } else {
+        nextStep = entry;
+        return { due, nextStep };
+      }
+    }
+    if (!progressed) break;
+  }
+  return { due, nextStep };
+}
+
+export function buildMaintenanceReminders(unitStats, month, maintenanceRecords, cyclesByUnit, normalizeUnitFn) {
   const reminders = [];
   const monthKey = String(month || "").slice(0, 7);
 
   PRODUCTION_TABLE_REMINDER_UNITS.forEach((unit) => {
-    const cfg = thresholds[unit] || {};
     const currentTons = parseFloat((unitStats[unit] && unitStats[unit].tons) || 0) || 0;
     const currentKg = parseFloat((unitStats[unit] && unitStats[unit].kg) || 0) || 0;
+    const cycleRows =
+      (Array.isArray(unitStats[unit]?.cycle) && unitStats[unit].cycle.length
+        ? unitStats[unit].cycle
+        : null) || resolveUnitCycle(unit, cyclesByUnit);
 
-    [
-      { key: "mesh", type: "Mesh Change", interval: cfg.mesh },
-      { key: "die", type: "Die Change", interval: cfg.die },
-    ].forEach(({ type, interval }) => {
-      if (!interval || interval <= 0) return;
-      const required = Math.floor(currentTons / interval);
+    const { due } = buildDueMaintenanceSteps(cycleRows, currentTons);
+    const consumed = {};
+    due.forEach((step) => {
+      const type = step.reminder_type;
+      const used = consumed[type] || 0;
       const logged = countMaintenanceLoggedInMonth(
         maintenanceRecords,
         monthKey,
@@ -154,18 +217,19 @@ export function buildMaintenanceReminders(unitStats, month, maintenanceRecords, 
         type,
         normalizeUnitFn
       );
-      const pending = Math.max(0, required - logged);
-      if (pending <= 0) return;
-      const level = logged + 1;
+      if (used < logged) {
+        consumed[type] = used + 1;
+        return;
+      }
       reminders.push({
         unit,
         reminder_type: type,
-        level,
-        interval_tons: interval,
-        threshold_tons: level * interval,
+        level: step.level,
+        interval_tons: step.interval_tons,
+        threshold_tons: step.threshold_tons,
         current_tons: currentTons,
         current_kg: currentKg,
-        pending_levels: pending,
+        pending_levels: 1,
         overdue: false,
       });
     });
@@ -174,9 +238,6 @@ export function buildMaintenanceReminders(unitStats, month, maintenanceRecords, 
   reminders.sort((a, b) => {
     const ui = PRODUCTION_TABLE_REMINDER_UNITS.indexOf(a.unit) - PRODUCTION_TABLE_REMINDER_UNITS.indexOf(b.unit);
     if (ui !== 0) return ui;
-    const ti = a.reminder_type === "Mesh Change" ? 0 : 1;
-    const tj = b.reminder_type === "Mesh Change" ? 0 : 1;
-    if (ti !== tj) return ti - tj;
     return (a.level || 0) - (b.level || 0);
   });
   return reminders;
@@ -194,26 +255,26 @@ export function buildReminderDialogBody(reminder, overdue) {
     `${prefix}<br><br>` +
     `<b>${unit}</b> month-to-date total target: <b>${current} tons</b> (${currentKg} kg).<br>` +
     `${type} is due at the <b>${threshold} ton</b> threshold ` +
-    `(interval: every ${interval} tons this month).<br><br>` +
+    `(interval step: ${interval} tons).<br><br>` +
+    `Cycle: Die Change → Mesh 1 Change → Mesh 2 Change → repeat.<br><br>` +
     `Please log ${type} via the Maintenance button.`
   );
 }
 
-export function nextThresholdHint(unit, type, currentTons, thresholds) {
-  const cfg = thresholds[unit];
-  if (!cfg) return "";
-  const interval = type === "mesh" ? cfg.mesh : cfg.die;
-  if (!interval || interval <= 0) return "";
-  const tons = parseFloat(currentTons) || 0;
-  const nextLevel = Math.floor(tons / interval) + 1;
-  const nextAt = nextLevel * interval;
-  const label = type === "mesh" ? "mesh" : "die";
-  return `next ${label} @ ${formatTons(nextAt)} t`;
+export function nextThresholdHint(unit, currentTons, cycle) {
+  const cycleRows = Array.isArray(cycle) && cycle.length ? cycle : DEFAULT_MAINTENANCE_INTERVAL_CYCLE;
+  const { nextStep } = buildDueMaintenanceSteps(cycleRows, currentTons);
+  if (!nextStep) return "";
+  return `next ${nextStep.reminder_type} @ ${formatTons(nextStep.threshold_tons)} t`;
 }
 
-export function buildMtdHeaderLabel(unitStats, thresholds) {
+export function buildMtdHeaderLabel(unitStats, cyclesOrThresholds) {
   if (!unitStats) return "";
   const tons = parseFloat(unitStats.tons) || 0;
-  const meshHint = nextThresholdHint(unitStats.unit, "mesh", tons, thresholds);
-  return `MTD Target: ${formatTons(tons)} t` + (meshHint ? ` (${meshHint})` : "");
+  const cycle =
+    (Array.isArray(unitStats.cycle) && unitStats.cycle) ||
+    (cyclesOrThresholds && cyclesOrThresholds[unitStats.unit]) ||
+    DEFAULT_MAINTENANCE_INTERVAL_CYCLE;
+  const hint = nextThresholdHint(unitStats.unit, tons, cycle);
+  return `MTD Target: ${formatTons(tons)} t` + (hint ? ` (${hint})` : "");
 }

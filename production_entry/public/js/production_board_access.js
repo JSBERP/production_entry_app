@@ -79,7 +79,9 @@ function toggleWCutCompanyFieldVisibility(frm, row) {
 }
 
 function setupAllowedUnitsQuery(frm) {
-	frm.set_query("unit", "allowed_units", () => {
+	// Table MultiSelect has no child grid — use parent-field set_query, not ("unit", "allowed_units").
+	if (!frm.fields_dict || !frm.fields_dict.allowed_units) return;
+	frm.set_query("allowed_units", () => {
 		const meta = wCutCompaniesFromBoardRows(frm.doc.allowed_boards || []);
 		return {
 			query:

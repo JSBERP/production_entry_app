@@ -32,7 +32,7 @@
    "fieldtype": "Select",
    "in_list_view": 1,
    "label": "Reminder Type",
-   "options": "Mesh Change\nDie Change",
+   "options": "Die Change\nMesh 1 Change\nMesh 2 Change\nMesh Change",
    "reqd": 1
   },
   {

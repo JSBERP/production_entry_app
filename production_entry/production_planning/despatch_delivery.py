@@ -47,20 +47,36 @@ def _planning_sales_order(ln):
 	return ""
 
 
-def _resolve_against_sales_order(ln, despatch_customer):
-	"""Link SO only when it belongs to Despatch Customer (or explicit override)."""
+def _resolve_against_sales_order(ln, despatch_customer, company=None):
+	"""Link SO only when it belongs to Despatch Customer (or explicit override).
+
+	Also skip when SO.company differs from the Delivery Note company — club merges
+	can mix lines whose planning SO is on another company.
+	"""
 	override = _cstr(
 		_line_get(ln, "custom_despatch_sales_order") or _line_get(ln, "despatch_sales_order")
 	)
+	candidates = []
 	if override and frappe.db.exists("Sales Order", override):
-		return override
-
+		candidates.append(override)
 	so = _planning_sales_order(ln)
-	if not so or not despatch_customer:
-		return ""
-	so_cust = _cstr(frappe.db.get_value("Sales Order", so, "customer"))
-	if so_cust and so_cust == _cstr(despatch_customer):
-		return so
+	if so and so not in candidates:
+		candidates.append(so)
+
+	for so_name in candidates:
+		if not so_name or not frappe.db.exists("Sales Order", so_name):
+			continue
+		so_cust = _cstr(frappe.db.get_value("Sales Order", so_name, "customer"))
+		if despatch_customer and so_cust and so_cust != _cstr(despatch_customer):
+			# Override may intentionally reallocate — still require company match below.
+			if so_name != override:
+				continue
+		if company:
+			so_co = _cstr(frappe.db.get_value("Sales Order", so_name, "company"))
+			if so_co and so_co != _cstr(company):
+				continue
+		if so_name == override or (so_cust and so_cust == _cstr(despatch_customer)):
+			return so_name
 	return ""
 
 
@@ -85,11 +101,11 @@ def _apply_dn_addresses(dn, customer, sales_order=None, preferred_shipping=None)
 			bill = _cstr(row.customer_address)
 
 	if not ship or not bill:
-		# Dynamic Link Customer → Address
+		# Dynamic Link only stores the Customer↔Address link — shipping/billing
+		# flags live on Address (and may be named differently by version).
 		addrs = frappe.db.sql(
 			"""
-			select parent, ifnull(is_shipping_address, 0) as is_ship,
-			       ifnull(is_primary_address, 0) as is_primary
+			select parent
 			from `tabDynamic Link`
 			where link_doctype = 'Customer' and link_name = %s
 			  and parenttype = 'Address'
@@ -97,16 +113,24 @@ def _apply_dn_addresses(dn, customer, sales_order=None, preferred_shipping=None)
 			customer,
 			as_dict=True,
 		) or []
-		# Prefer Address flags when columns exist
+		has_ship_flag = frappe.db.has_column("Address", "is_shipping_address")
+		has_primary_flag = frappe.db.has_column("Address", "is_primary_address")
+		has_addr_type = frappe.db.has_column("Address", "address_type")
 		for a in addrs:
 			aname = _cstr(a.parent)
 			if not aname:
 				continue
 			flags = {}
-			if frappe.db.has_column("Address", "is_shipping_address"):
+			if has_ship_flag:
 				flags["ship"] = cint_safe(frappe.db.get_value("Address", aname, "is_shipping_address"))
-			if frappe.db.has_column("Address", "is_primary_address"):
+			if has_primary_flag:
 				flags["primary"] = cint_safe(frappe.db.get_value("Address", aname, "is_primary_address"))
+			if has_addr_type and not flags.get("ship"):
+				atype = _cstr(frappe.db.get_value("Address", aname, "address_type")).lower()
+				if atype == "shipping":
+					flags["ship"] = 1
+				elif atype == "billing" and not flags.get("primary"):
+					flags["primary"] = 1
 			if not ship and flags.get("ship"):
 				ship = aname
 			if not bill and flags.get("primary"):
@@ -134,15 +158,61 @@ def _clubbing_shipping_address_for_dn(despatch_approval, customer, party_code=No
 	so = _cstr(sales_order)
 	cust = _cstr(customer)
 
-	# Prefer exact party_code match, then sales_order, then customer
-	candidates = frappe.get_all(
-		"Clubbing Sheet Item",
-		filters={"parent": club},
-		fields=["custom_shipping_address", "party_code", "sales_order", "customer", "order_code"],
-		order_by="idx asc",
-	) or []
+	# Never assume optional columns exist — sites vary (no order_code on Clubbing Sheet Item).
+	optional = (
+		"party_code",
+		"order_code",
+		"custom_party_code",
+		"custom_order_code",
+		"sales_order",
+		"customer",
+	)
+	fields = ["name", "custom_shipping_address"]
+	for fn in optional:
+		if frappe.db.has_column("Clubbing Sheet Item", fn):
+			fields.append(fn)
+
+	def _fetch(fieldnames):
+		try:
+			return (
+				frappe.get_all(
+					"Clubbing Sheet Item",
+					filters={"parent": club},
+					fields=fieldnames,
+					order_by="idx asc",
+				)
+				or []
+			)
+		except Exception as exc:
+			# Retry with shipping address only if a stale/missing column was selected.
+			msg = _cstr(exc).lower()
+			if "unknown column" in msg or "1054" in msg:
+				frappe.log_error(
+					frappe.get_traceback(),
+					"clubbing shipping address column fallback",
+				)
+				return (
+					frappe.get_all(
+						"Clubbing Sheet Item",
+						filters={"parent": club},
+						fields=["name", "custom_shipping_address"],
+						order_by="idx asc",
+					)
+					or []
+				)
+			raise
+
+	candidates = _fetch(fields)
 	if not candidates:
 		return ""
+
+	def _row_party_codes(row):
+		codes = []
+		for key in ("party_code", "order_code", "custom_party_code", "custom_order_code"):
+			v = _cstr(row.get(key))
+			if v and v not in codes:
+				codes.append(v)
+		return codes
 
 	def _pick(pred):
 		for row in candidates:
@@ -151,9 +221,7 @@ def _clubbing_shipping_address_for_dn(despatch_approval, customer, party_code=No
 		return ""
 
 	if pc:
-		found = _pick(
-			lambda r: _cstr(r.get("party_code")) == pc or _cstr(r.get("order_code")) == pc
-		)
+		found = _pick(lambda r: pc in _row_party_codes(r))
 		if found:
 			return found
 	if so:
@@ -164,7 +232,8 @@ def _clubbing_shipping_address_for_dn(despatch_approval, customer, party_code=No
 		found = _pick(lambda r: _cstr(r.get("customer")) == cust)
 		if found:
 			return found
-	return ""
+	# Last resort: first row on the club that has a shipping address.
+	return _pick(lambda _r: True)
 
 
 def cint_safe(v):
@@ -241,7 +310,12 @@ def _value_from_driver_master(driver, driver_dt, *fieldnames):
 
 
 def _apply_clubbing_transporter_to_dn(dn, despatch_approval):
-	"""Copy transport fields from linked Clubbing Sheet onto Delivery Note."""
+	"""Copy transport fields from linked Clubbing Sheet onto Delivery Note.
+
+	Vehicle: prefer vehicle_no; when Vehicle Feet = Other the number is often only
+	in other_vehicle_no — use that as fallback.
+	Driver Name / Ph: Clubbing Sheet text fields OR Driver master.
+	"""
 	if not frappe.db.exists("DocType", "Clubbing Sheet"):
 		return
 	club_name = _cstr(getattr(despatch_approval, "custom_clubbing_sheet", None) or "")
@@ -258,17 +332,38 @@ def _apply_clubbing_transporter_to_dn(dn, despatch_approval):
 	driver_dt = _driver_link_doctype()
 	if driver:
 		_set_dn_field(dn, "driver", driver)
+
+	driver_name = ""
+	if driver:
 		driver_name = _value_from_driver_master(
 			driver, driver_dt, "driver_name", "full_name", "employee_name", "name1"
 		)
-		if driver_name:
-			_set_dn_field(dn, "driver_name", driver_name)
+	if not driver_name:
+		_, driver_name = _club_field_value(
+			club, "drive_name", "driver_name", "custom_driver_name", "driver_full_name"
+		)
+	if not driver_name and driver:
+		driver_name = driver
+	if driver_name:
+		_set_dn_field(dn, "driver_name", driver_name)
+		if _doc_has_field("Delivery Note", "custom_driver_name"):
+			_set_dn_field(dn, "custom_driver_name", driver_name)
 
-	_, vehicle_no = _club_field_value(club, "vehicle_no")
+	_, vehicle_no = _club_field_value(
+		club,
+		"vehicle_no",
+		"other_vehicle_no",
+		"custom_other_vehicle_no",
+		"custom_vehicle_no",
+	)
 	if vehicle_no:
 		_set_dn_field(dn, "vehicle_no", vehicle_no)
+		if _doc_has_field("Delivery Note", "custom_vehicle_no"):
+			_set_dn_field(dn, "custom_vehicle_no", vehicle_no)
 
-	_, driver_phone = _club_field_value(club, "driver_ph_no", "driver_phone", "driver_ph")
+	_, driver_phone = _club_field_value(
+		club, "driver_ph_no", "driver_phone", "driver_ph", "custom_driver_ph_no"
+	)
 	if not driver_phone and driver:
 		driver_phone = _value_from_driver_master(
 			driver, driver_dt, "cell_number", "mobile_no", "phone", "driver_ph_no", "contact_number"
@@ -307,7 +402,16 @@ def _match_so_detail(sales_order, item_code, qty):
 
 
 def _group_despatch_lines_by_item(lines):
-	"""Group despatch approval lines by item_code — sum qty, collect batches."""
+	"""Group despatch approval lines by item_code — sum qty, collect batches.
+
+	Bundle packaging …-Bn with no FG ledger expands to packed child rolls for the
+	Delivery Note stock pick (View Rolls still shows …-Bn on Logistics).
+	"""
+	from production_entry.production_planning.despatch_logistics import (
+		_batch_fg_qty,
+		_bundle_sticker_child_batches_with_stock,
+	)
+
 	groups = {}
 	for ln in lines or []:
 		qty = flt(_line_get(ln, "qty")) or flt(_line_get(ln, "net_weight"))
@@ -320,8 +424,21 @@ def _group_despatch_lines_by_item(lines):
 		grp["qty"] += qty
 		grp["lines"].append(ln)
 		bn = _cstr(_line_get(ln, "batch_no"))
-		if bn:
+		if not bn:
+			continue
+		# Prefer …-Bn when it has FG; otherwise ship the packed children that hold stock.
+		if _batch_fg_qty(bn) > 0.001:
 			grp["batches"].append((bn, qty))
+			continue
+		children = _bundle_sticker_child_batches_with_stock(bn)
+		if children:
+			for ch in children:
+				cb = _cstr(ch.get("batch_no"))
+				cq = flt(ch.get("qty") or 0)
+				if cb and cq > 0:
+					grp["batches"].append((cb, cq))
+			continue
+		grp["batches"].append((bn, qty))
 	return groups
 
 
@@ -447,7 +564,11 @@ def _roll_detail_from_batch(batch_no, qty=None):
 
 
 def _refresh_rolls_from_batch(rolls):
-	"""Re-read quality/color/gsm/width/meters from Batch for each roll row."""
+	"""Re-read quality/color/gsm/width/meters/net from Batch for each roll row.
+
+	Prefer current Batch custom_net_weight / custom_gross_weight so DN qty tracks
+	SPR core corrections. Fall back to stored JSON net only when Batch has none.
+	"""
 	out = []
 	for r in rolls or []:
 		if not isinstance(r, dict):
@@ -455,13 +576,12 @@ def _refresh_rolls_from_batch(rolls):
 		bn = _cstr(r.get("batch_no"))
 		if not bn:
 			continue
-		qty = flt(r.get("net_weight"))
-		fresh = _roll_detail_from_batch(bn, qty if qty > 0 else None)
-		# Keep explicit qty from stored JSON / despatch line when Batch qty differs
-		if qty > 0:
-			fresh["net_weight"] = qty
-			if not flt(fresh.get("gross_weight")):
-				fresh["gross_weight"] = qty + 2
+		stored_net = flt(r.get("net_weight"))
+		fresh = _roll_detail_from_batch(bn, None)
+		if flt(fresh.get("net_weight")) <= 0 and stored_net > 0:
+			fresh["net_weight"] = stored_net
+			if flt(fresh.get("gross_weight")) <= 0:
+				fresh["gross_weight"] = flt(r.get("gross_weight")) or (stored_net + 2)
 		out.append(fresh)
 	return out
 
@@ -552,26 +672,55 @@ def _order_code_from_lines(grp_lines, fallback_party_code=""):
 
 
 def _fg_warehouse_for_despatch_batches(batch_entries, company, fallback):
-	"""Use the finished-goods warehouse that holds these rolls, when they all sit in one."""
+	"""Use the finished-goods warehouse that holds these rolls, when they all sit in one.
+
+	Always scoped to ``company`` so a cross-company SLE/warehouse cannot be chosen
+	for the Delivery Note (multi-company InvalidWarehouseCompany).
+	"""
 	from production_entry.production_planning.planning_doctypes import finished_goods_warehouse_for_batch
 
 	found = []
 	for entry in batch_entries or []:
 		bn = entry[0] if isinstance(entry, (list, tuple)) else entry
-		wh = finished_goods_warehouse_for_batch(bn, fallback)
+		wh = finished_goods_warehouse_for_batch(bn, fallback, company=company)
 		if wh:
+			# Double-check company even if helper was called without filter on older code.
+			wh_co = _cstr(frappe.db.get_value("Warehouse", wh, "company"))
+			if company and wh_co and wh_co != _cstr(company):
+				continue
 			found.append(wh)
 	if found and len(set(found)) == 1:
 		return found[0]
 	return fallback
 
 
-def build_delivery_note_from_despatch(despatch_approval, party_code=None, despatch_customer=None):
+def stock_company_for_despatch_line(ln, fallback_company=""):
+	"""Company that owns the warehouse currently holding this roll (positive stock)."""
+	from production_entry.production_planning.planning_doctypes import finished_goods_warehouse_for_batch
+
+	bn = _cstr(_line_get(ln, "batch_no"))
+	fb = _cstr(fallback_company)
+	if not bn:
+		return fb
+	# Prefer any positive FG stock location (do not force fallback company yet).
+	wh = finished_goods_warehouse_for_batch(bn, "")
+	if wh:
+		co = _cstr(frappe.db.get_value("Warehouse", wh, "company"))
+		if co:
+			return co
+	# No positive stock — fall back to despatch from_company
+	return fb
+
+
+def build_delivery_note_from_despatch(
+	despatch_approval, party_code=None, despatch_customer=None, company=None
+):
 	"""Build Delivery Note doc (not saved) from approved despatch lines.
 
 	Filters:
 	- party_code is not None → only that Order Code
 	- despatch_customer is not None → only that Despatch Customer
+	- company is not None → Delivery Note company (stock must belong to it)
 	"""
 	da = despatch_approval
 	if isinstance(da, str):
@@ -579,7 +728,7 @@ def build_delivery_note_from_despatch(despatch_approval, party_code=None, despat
 	if not da.lines:
 		frappe.throw(_("Despatch Approval has no lines."))
 
-	fc = _cstr(da.from_company)
+	fc = _cstr(company) or _cstr(da.from_company)
 	wh = _fg_warehouse_for_company(fc)
 	if not wh:
 		frappe.throw(_("No finished-goods warehouse configured for {0}.").format(fc))
@@ -614,7 +763,7 @@ def build_delivery_note_from_despatch(despatch_approval, party_code=None, despat
 	# Resolve SO once from first matching line (conditional)
 	against_so = ""
 	for ln in lines:
-		against_so = _resolve_against_sales_order(ln, customer)
+		against_so = _resolve_against_sales_order(ln, customer, company=fc)
 		if against_so:
 			break
 
@@ -639,7 +788,9 @@ def build_delivery_note_from_despatch(despatch_approval, party_code=None, despat
 			continue
 		grp_lines = grp.get("lines") or []
 		first_ln = grp_lines[0] if grp_lines else None
-		so_for_line = _resolve_against_sales_order(first_ln, customer) if first_ln else ""
+		so_for_line = (
+			_resolve_against_sales_order(first_ln, customer, company=fc) if first_ln else ""
+		)
 		row = {
 			"item_code": item_code,
 			"qty": total_qty,
@@ -673,6 +824,16 @@ def build_delivery_note_from_despatch(despatch_approval, party_code=None, despat
 		rolls = _rolls_json_for_batches(batch_entries)
 		if rolls and _doc_has_field("Delivery Note Item", "custom_despatch_rolls_json"):
 			row["custom_despatch_rolls_json"] = json.dumps(rolls)
+		# Qty is Kg (stock UOM) = sum of roll nets; also stamp NW/GW columns on the DN row
+		sum_net = flt(sum(flt(r.get("net_weight")) for r in (rolls or [])), 3)
+		sum_gross = flt(sum(flt(r.get("gross_weight")) for r in (rolls or [])), 3)
+		if sum_net > 0:
+			row["qty"] = sum_net
+			total_qty = sum_net
+		if sum_net > 0 and _doc_has_field("Delivery Note Item", "custom_net_weight"):
+			row["custom_net_weight"] = sum_net
+		if sum_gross > 0 and _doc_has_field("Delivery Note Item", "custom_gross_weight"):
+			row["custom_gross_weight"] = sum_gross
 
 		dn.append("items", row)
 

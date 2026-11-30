@@ -17,7 +17,41 @@ from production_entry.production_planning.planning_doctypes import (
 
 DOCTYPE_ACCESS = "Production Board Access"
 CHILD_DOCTYPES = ("Production Board Access Unit", "Production Board Access Board")
-DATE_MODES = ("Today", "Last 24 Hours", "Last N Days", "Unlimited")
+DATE_MODES = ("Today", "Last 24 Hours", "Last N Days", "Yesterday, Today and Tomorrow", "Unlimited")
+
+# Read-only Production Table access (no write actions; page alone, not Kanban board).
+PRODUCTION_TABLE_VIEWER_ROLE = "Production Table Viewer"
+PRODUCTION_TABLE_VIEWER_PROFILE = "Production Table Viewer"
+_PRODUCTION_TABLE_VIEWER_FREEZES = {
+	"maintenance": True,
+	"transfer": True,
+	"despatch": True,
+	"arrangement": True,
+	"assign_shift": True,
+	"sync_spr": True,
+	"merge": True,
+	"reorder": True,
+	"production_plan": True,
+	"spr_wo": True,
+}
+
+# These roles get the Planning home icon, but Planning shows Production Table only
+# (not Clubbing / masters / other planning DocTypes). Planning Team keeps full menu.
+PLANNING_PRODUCTION_TABLE_ONLY_ROLES = frozenset(
+	{
+		PRODUCTION_TABLE_VIEWER_ROLE,
+		"Co-ordinator",
+		"Despatch Executive",
+	}
+)
+_PLANNING_FULL_MENU_ROLES = frozenset(
+	{
+		"System Manager",
+		"Administrator",
+		"Planning Team",
+		"Planning Team Manager",
+	}
+)
 
 BOARD_SLUGS = (
 	"production-board",
@@ -225,6 +259,31 @@ def _user_has_operator_role(user: str | None = None) -> bool:
 	return "Operator" in frappe.get_roles(user)
 
 
+def _user_has_production_table_viewer_role(user: str | None = None) -> bool:
+	user = user or frappe.session.user
+	if not user or user in ("Guest",):
+		return False
+	return PRODUCTION_TABLE_VIEWER_ROLE in frappe.get_roles(user)
+
+
+def _production_table_viewer_scope() -> dict:
+	"""Read-only Production Table — no Kanban, all write actions frozen."""
+	return {
+		"unlimited": False,
+		"allowed_units": [],
+		"allowed_boards": ["production-table"],
+		"min_date": None,
+		"max_date": None,
+		"date_mode": "Unlimited",
+		"allowed_dates": [],
+		"date_picker_frozen": False,
+		"view_scope_locked": False,
+		"strict_boards": True,
+		"read_only": True,
+		"frozen_actions": dict(_PRODUCTION_TABLE_VIEWER_FREEZES),
+	}
+
+
 def _board_access_schema_ready() -> bool:
 	cached = getattr(frappe.local, "_pe_board_access_schema_ready", None)
 	if cached is not None:
@@ -302,9 +361,99 @@ def page_has_permission(doc, ptype=None, user=None, debug=False, **kwargs):
 		return None
 
 	allowed = _user_allowed_page_slugs(scope)
+	# Production Table Viewer: exact page only (do not open Production Board via alias).
+	if scope.get("strict_boards"):
+		return slug in allowed
 	if _equivalent_board_slugs(slug) & allowed:
 		return True
 	return False
+
+
+def _user_has_planning_full_menu(user: str | None = None) -> bool:
+	user = user or frappe.session.user
+	if not user or user in ("Guest",):
+		return False
+	return bool(set(frappe.get_roles(user)) & _PLANNING_FULL_MENU_ROLES)
+
+
+def _user_gets_planning_production_table_only(user: str | None = None) -> bool:
+	"""Co-ordinator / Despatch / Viewer: Planning icon OK, menu = Production Table only."""
+	user = user or frappe.session.user
+	if not user or user in ("Guest",):
+		return False
+	if _user_has_planning_full_menu(user):
+		return False
+	return bool(set(frappe.get_roles(user)) & PLANNING_PRODUCTION_TABLE_ONLY_ROLES)
+
+
+def _is_production_table_sidebar_row(row) -> bool:
+	"""Keep only Production Table; drop Home / masters / other Planning links."""
+	if isinstance(row, dict):
+		label = str(row.get("label") or "").strip().lower()
+		link_to = str(row.get("link_to") or "").strip().lower()
+		link_type = str(row.get("link_type") or row.get("type") or "").strip().lower()
+		url = str(row.get("url") or "").strip().lower()
+	else:
+		label = str(getattr(row, "label", None) or "").strip().lower()
+		link_to = str(getattr(row, "link_to", None) or "").strip().lower()
+		link_type = str(
+			getattr(row, "link_type", None) or getattr(row, "type", None) or ""
+		).strip().lower()
+		url = str(getattr(row, "url", None) or "").strip().lower()
+	if link_to == "production-table" or label == "production table":
+		return True
+	if link_type == "page" and "production-table" in link_to:
+		return True
+	if "production-table" in url:
+		return True
+	return False
+
+
+def _is_planning_workspace_bucket(ws: dict) -> bool:
+	name = str(ws.get("name") or "").strip().lower()
+	title = str(ws.get("title") or "").strip().lower()
+	# Exact Planning workspace only — do not touch "Planning Team".
+	return name == "planning" or title == "planning"
+
+
+def _filter_planning_to_production_table_only(bootinfo) -> None:
+	"""For Co-ordinator / Despatch Executive / Viewer: Planning shows Production Table alone."""
+	if not _user_gets_planning_production_table_only():
+		return
+
+	# Workspace Sidebar (left nav under Planning home icon)
+	wsi = bootinfo.get("workspace_sidebar_item")
+	if isinstance(wsi, dict):
+		planning = wsi.get("planning")
+		if isinstance(planning, dict) and isinstance(planning.get("items"), list):
+			planning["items"] = [r for r in planning["items"] if _is_production_table_sidebar_row(r)]
+
+	# Workspace shortcuts / links on the Planning desk page
+	workspaces = bootinfo.get("workspaces")
+	items = []
+	if isinstance(workspaces, dict):
+		items = list(workspaces.values())
+	elif isinstance(workspaces, list):
+		items = workspaces
+	for ws in items:
+		if not isinstance(ws, dict) or not _is_planning_workspace_bucket(ws):
+			continue
+		for key in ("shortcuts", "links"):
+			rows = ws.get(key)
+			if not isinstance(rows, list):
+				continue
+			kept = []
+			for r in rows:
+				slug = _workspace_link_slug(r)
+				row_type = _workspace_row_type(r)
+				label = ""
+				if isinstance(r, dict):
+					label = str(r.get("label") or "").strip().lower()
+				if slug == "production-table" or label == "production table":
+					kept.append(r)
+				elif row_type == "page" and slug == "production-table":
+					kept.append(r)
+			ws[key] = kept
 
 
 def extend_bootinfo(bootinfo):
@@ -323,6 +472,13 @@ def extend_bootinfo(bootinfo):
 	except Exception:
 		pass
 
+	# Always apply Planning→Production Table menu trim for Co-ordinator / Despatch / Viewer,
+	# even when the user has unlimited / broad Production Board Access.
+	try:
+		_filter_planning_to_production_table_only(bootinfo)
+	except Exception:
+		frappe.log_error(frappe.get_traceback(), "filter_planning_to_production_table_only")
+
 	if scope.get("unlimited"):
 		return
 
@@ -332,13 +488,15 @@ def extend_bootinfo(bootinfo):
 
 	managed = _all_managed_page_slugs()
 	allowed = _user_allowed_page_slugs(scope)
+	strict = bool(scope.get("strict_boards"))
 
 	for key in list(page_info.keys()):
 		norm = _normalize_board_slug(key)
 		if not norm:
 			continue
 		if norm in managed or (_equivalent_board_slugs(norm) & managed):
-			if not (_equivalent_board_slugs(norm) & allowed):
+			ok = (norm in allowed) if strict else bool(_equivalent_board_slugs(norm) & allowed)
+			if not ok:
 				page_info.pop(key, None)
 
 	for slug in sorted(allowed):
@@ -354,7 +512,9 @@ def extend_bootinfo(bootinfo):
 		)
 		page_info[norm] = {"title": title, "route": norm}
 
-	_filter_boot_workspace_page_links(bootinfo, allowed, managed)
+	_filter_boot_workspace_page_links(
+		bootinfo, allowed, managed, strict_boards=bool(scope.get("strict_boards"))
+	)
 
 
 def _workspace_link_slug(row) -> str:
@@ -369,8 +529,29 @@ def _workspace_link_slug(row) -> str:
 	return _normalize_board_slug(link_to)
 
 
-def _keep_workspace_page_row(row, allowed: set[str], managed: set[str]) -> bool:
+def _workspace_row_type(row) -> str:
+	if isinstance(row, dict):
+		return (row.get("type") or row.get("link_type") or "").strip().lower()
+	return (getattr(row, "type", None) or getattr(row, "link_type", None) or "").strip().lower()
+
+
+def _keep_workspace_page_row(row, allowed: set[str], managed: set[str], strict_boards: bool = False) -> bool:
+	"""Keep workspace shortcut/link rows for the user's allowed boards.
+
+	``strict_boards`` (Production Table Viewer): only keep exact allowed Page links —
+	hide DocTypes, Card Breaks, and every other page (Planning icon shows Production Table alone).
+	"""
+	row_type = _workspace_row_type(row)
 	slug = _workspace_link_slug(row)
+
+	if strict_boards:
+		# Only Page → production-table (or whatever is in allowed); drop DocType / cards / others.
+		if row_type not in ("page",) and not slug:
+			return False
+		if not slug:
+			return False
+		return slug in allowed
+
 	if not slug:
 		return True
 	if slug not in managed and not (_equivalent_board_slugs(slug) & managed):
@@ -378,7 +559,9 @@ def _keep_workspace_page_row(row, allowed: set[str], managed: set[str]) -> bool:
 	return bool(_equivalent_board_slugs(slug) & allowed)
 
 
-def _filter_boot_workspace_page_links(bootinfo, allowed: set[str], managed: set[str]) -> None:
+def _filter_boot_workspace_page_links(
+	bootinfo, allowed: set[str], managed: set[str], strict_boards: bool = False
+) -> None:
 	workspaces = bootinfo.get("workspaces")
 	items = []
 	if isinstance(workspaces, dict):
@@ -392,7 +575,41 @@ def _filter_boot_workspace_page_links(bootinfo, allowed: set[str], managed: set[
 			rows = ws.get(key)
 			if not isinstance(rows, list):
 				continue
-			ws[key] = [r for r in rows if _keep_workspace_page_row(r, allowed, managed)]
+			ws[key] = [
+				r for r in rows if _keep_workspace_page_row(r, allowed, managed, strict_boards=strict_boards)
+			]
+		if strict_boards:
+			sc = ws.get("shortcuts") or []
+			lk = ws.get("links") or []
+			title = str(ws.get("title") or ws.get("name") or "").strip().lower()
+			name = str(ws.get("name") or "").strip().lower()
+			# Only keep the Planning workspace icon; hide Production / Queuing / Scheduler, etc.
+			is_planning_ws = ("planning" in title) or ("planning" in name)
+			if not is_planning_ws or (not sc and not lk):
+				ws["_pe_hide"] = 1
+
+	if strict_boards:
+		_drop_empty_workspaces_from_boot(bootinfo)
+
+
+def _drop_empty_workspaces_from_boot(bootinfo) -> None:
+	"""Remove workspaces marked empty for Production Table Viewer."""
+	workspaces = bootinfo.get("workspaces")
+	if isinstance(workspaces, dict):
+		for key in list(workspaces.keys()):
+			ws = workspaces.get(key)
+			if isinstance(ws, dict) and ws.get("_pe_hide"):
+				workspaces.pop(key, None)
+	elif isinstance(workspaces, list):
+		bootinfo["workspaces"] = [
+			ws for ws in workspaces if not (isinstance(ws, dict) and ws.get("_pe_hide"))
+		]
+	# Also trim allowed_workspaces / workspace sidebar keys when present
+	for key in ("allowed_workspaces", "workspace_sidebar_item"):
+		val = bootinfo.get(key)
+		if not isinstance(val, list):
+			continue
+		# leave as-is if structure unknown; sidebar mainly uses workspaces dict
 
 
 @frappe.whitelist()
@@ -408,11 +625,17 @@ def get_production_board_user_context(board_slug: str | None = None):
 			permitted = True
 		else:
 			allowed = set(scope.get("allowed_boards") or [])
-			permitted = bool(_equivalent_board_slugs(board_slug_norm) & allowed)
+			if scope.get("strict_boards"):
+				permitted = board_slug_norm in allowed
+			else:
+				permitted = bool(_equivalent_board_slugs(board_slug_norm) & allowed)
 			access_name = _access_docname_for_user(frappe.session.user)
 			if access_name and permitted:
 				frozen_actions = _frozen_actions_for_board(access_name, board_slug_norm)
 				w_cut_settings = _w_cut_d_cut_settings_for_board(access_name, board_slug_norm)
+	# Role-based read-only freezes (Production Table Viewer) when no PBA freeze row.
+	if not frozen_actions and scope.get("frozen_actions"):
+		frozen_actions = dict(scope.get("frozen_actions") or {})
 	hide_customer_columns = bool(
 		not scope.get("unlimited") and _user_has_operator_role(frappe.session.user)
 	)
@@ -428,6 +651,7 @@ def get_production_board_user_context(board_slug: str | None = None):
 		"date_picker_frozen": bool(scope.get("date_picker_frozen")),
 		"view_scope_locked": bool(scope.get("view_scope_locked")),
 		"frozen_actions": frozen_actions,
+		"read_only": bool(scope.get("read_only")),
 		"w_cut_d_cut_company_scope": w_cut_settings.get("company_scope"),
 		"company_scope_locked": bool(w_cut_settings.get("company_scope_locked")),
 		"hide_customer_columns": hide_customer_columns,
@@ -740,6 +964,8 @@ def _load_user_board_scope(user: str) -> dict:
 	if not _board_access_schema_ready():
 		if _is_privileged_user(user):
 			return _unlimited_scope()
+		if _user_has_production_table_viewer_role(user):
+			return _production_table_viewer_scope()
 		return _empty_restricted_scope()
 
 	# Explicit Production Board Access row always wins (even for System Manager).
@@ -749,6 +975,10 @@ def _load_user_board_scope(user: str) -> dict:
 
 	if _is_privileged_user(user):
 		return _unlimited_scope()
+
+	# Role-only read access to Production Table (no Kanban / no write buttons).
+	if _user_has_production_table_viewer_role(user):
+		return _production_table_viewer_scope()
 
 	return _empty_restricted_scope()
 
@@ -766,6 +996,8 @@ def _date_window_for_mode(date_mode: str, window_days: int) -> tuple[str | None,
 	if mode == "Last N Days":
 		days = max(1, window_days or 1)
 		return str(add_days(today_s, -(days - 1))), today_s
+	if mode == "Yesterday, Today and Tomorrow":
+		return str(add_days(today_s, -1)), str(add_days(today_s, 1))
 	return today_s, today_s
 
 
@@ -848,6 +1080,7 @@ def assert_unit_allowed(unit: str, user: str | None = None, scope: dict | None =
 
 
 def clamp_date(value, user: str | None = None, scope: dict | None = None):
+	"""Strict date check used by write paths — throws if outside the allowed window."""
 	if value in (None, ""):
 		return value
 	scope = scope or get_user_board_scope(user)
@@ -863,6 +1096,23 @@ def clamp_date(value, user: str | None = None, scope: dict | None = None):
 	return d
 
 
+def soft_clamp_date(value, user: str | None = None, scope: dict | None = None):
+	"""Pull a date into the allowed window (read paths). Never throws for out-of-range."""
+	if value in (None, ""):
+		return value
+	scope = scope or get_user_board_scope(user)
+	if scope.get("unlimited"):
+		return getdate(value)
+	d = getdate(value)
+	min_d = scope.get("min_date")
+	max_d = scope.get("max_date")
+	if min_d and d < getdate(min_d):
+		d = getdate(min_d)
+	if max_d and d > getdate(max_d):
+		d = getdate(max_d)
+	return d
+
+
 def clamp_date_range(start_date, end_date, user: str | None = None, scope: dict | None = None) -> tuple:
 	scope = scope or get_user_board_scope(user)
 	if scope.get("unlimited"):
@@ -871,6 +1121,23 @@ def clamp_date_range(start_date, end_date, user: str | None = None, scope: dict 
 	e = clamp_date(end_date, user=user, scope=scope)
 	if s > e:
 		frappe.throw(_("Not permitted"), frappe.PermissionError)
+	return s, e
+
+
+def soft_clamp_date_range(start_date, end_date, user: str | None = None, scope: dict | None = None) -> tuple:
+	"""Intersect a requested range with the allowed window (read paths)."""
+	scope = scope or get_user_board_scope(user)
+	if scope.get("unlimited"):
+		return getdate(start_date), getdate(end_date)
+	min_d = scope.get("min_date")
+	max_d = scope.get("max_date")
+	if not min_d and not max_d:
+		return getdate(start_date), getdate(end_date)
+	s = soft_clamp_date(start_date, user=user, scope=scope)
+	e = soft_clamp_date(end_date, user=user, scope=scope)
+	if s > e:
+		anchor = getdate(max_d or min_d or today())
+		return anchor, anchor
 	return s, e
 
 
@@ -895,16 +1162,30 @@ def enforce_board_read(
 	end_date=None,
 	user: str | None = None,
 ) -> dict:
+	"""Authorize a board read. Out-of-window dates are soft-clamped (not thrown) so
+	background reads like MTD month aggregates do not pop a Not permitted dialog.
+	Callers that query by date should honour ``clamped_date`` / ``clamped_start_date`` /
+	``clamped_end_date`` on the returned dict.
+	"""
 	scope = get_user_board_scope(user)
+	result = dict(scope)
 	if not scope.get("unlimited"):
 		assert_board_allowed(board_slug, user=user)
 		if _unit_requires_access_check(unit):
 			assert_unit_allowed(unit, user=user, scope=scope)
 		if date not in (None, ""):
-			clamp_date(date, user=user, scope=scope)
+			result["clamped_date"] = soft_clamp_date(date, user=user, scope=scope)
 		if start_date and end_date:
-			clamp_date_range(start_date, end_date, user=user, scope=scope)
-	return scope
+			s, e = soft_clamp_date_range(start_date, end_date, user=user, scope=scope)
+			result["clamped_start_date"] = s
+			result["clamped_end_date"] = e
+	else:
+		if date not in (None, ""):
+			result["clamped_date"] = getdate(date)
+		if start_date and end_date:
+			result["clamped_start_date"] = getdate(start_date)
+			result["clamped_end_date"] = getdate(end_date)
+	return result
 
 
 def enforce_board_write(board_slug: str | None, unit=None, date=None, user: str | None = None) -> dict:

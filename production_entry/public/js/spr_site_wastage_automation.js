@@ -713,8 +713,10 @@ function add_incremental_wastage_legacy(frm, item_row) {
     var w_shf_f = fmap.shafts; w_row[w_shf_f] = row_shafts;
 
     w_row[w_qty_f] = row_shafts * tail_weight;
-    w_row[w_rec_f] = (row_shafts > 1 ? row_shafts - 1 : 0) * tail_weight;
-    w_row[w_net_f] = net_wastage;
+    // Recycled qty / net only when Recycle to Next is already ticked (never invent).
+    var is_rec_next = w_row[w_chk_f] || w_row.recycle_to_next || w_row.custom_recycle_to_next;
+    w_row[w_rec_f] = is_rec_next ? ((row_shafts > 1 ? row_shafts - 1 : 0) * tail_weight) : 0;
+    w_row[w_net_f] = is_rec_next ? 0 : net_wastage;
     w_row[w_osg_f] = tail_weight;
 
     // --- BATCH NO ---
@@ -749,10 +751,9 @@ function add_incremental_wastage_legacy(frm, item_row) {
         }
     }
 
-    if (recycled_from_prev > 0) {
-        w_row[w_chk_f] = 1;
-        w_row[w_net_f] = 0;
-    }
+    // Do NOT auto-tick Recycle to Next from previous job — operator sets it only in
+    // GSM View Patty Wastage (manual). recycled_from_prev is kept for reference only.
+    void recycled_from_prev;
 
     append_wastage_running_series(frm, wastage_field);
     update_wastage_label_actions(frm, wastage_field);
@@ -780,19 +781,21 @@ function repair_spr_wastage_from_server(frm, force) {
     if (!force && frm.__spr_wastage_repaired_for === frm.doc.name) return;
     frm.__spr_wastage_repaired_for = frm.doc.name;
     frm.__spr_wastage_repairing = true;
+    // Use GSM shaft-aware ensure (not job-level force_recalculate) so opening SPR
+    // does not wipe per-shaft Running Patty / invent Recycle rows.
     frappe.call({
         method:
-            'production_entry.production_planning.doctype.shaft_production_run.shaft_production_run.force_recalculate_spr_wastage_and_recycle',
+            'production_entry.production_planning.unified_production_entry_api.ensure_gsm_patty_shaft_rows',
         args: { spr_name: frm.doc.name },
         freeze: false,
         callback: function (r) {
             frm.__spr_wastage_repairing = false;
             var msg = (r && r.message) || {};
-            if (msg.status === 'no_computed') {
-                calculate_wastage_automation(frm, true);
+            if (msg.status === 'ok' || msg.status === 'skipped_submitted') {
+                frm.reload_doc();
                 return;
             }
-            frm.reload_doc();
+            calculate_wastage_automation(frm, true);
         },
         error: function () {
             frm.__spr_wastage_repairing = false;

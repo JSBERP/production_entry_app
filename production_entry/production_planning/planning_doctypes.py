@@ -644,26 +644,46 @@ def resolve_mix_roll_company_and_fg_warehouse(unit):
 	return company, fg_wh
 
 
-def finished_goods_warehouse_for_batch(batch_no, fallback=""):
-	"""Warehouse that currently holds this batch, when it is a finished-goods warehouse."""
+def finished_goods_warehouse_for_batch(batch_no, fallback="", company=None):
+	"""Warehouse that currently holds this batch (positive qty), preferably Finished Goods.
+
+	Uses remaining stock balance — not the latest SLE alone — so a later zero-balance
+	or cross-company SLE cannot steal the warehouse for Delivery Note / despatch.
+	When ``company`` is set, only warehouses of that company are considered.
+	"""
 	import frappe
 
 	batch_no = str(batch_no or "").strip()
 	fallback = str(fallback or "").strip()
+	company = str(company or "").strip()
 	if not batch_no:
 		return fallback
-	row = frappe.db.sql(
+
+	rows = frappe.db.sql(
 		"""
-		select warehouse
-		from `tabStock Ledger Entry`
-		where batch_no = %s and is_cancelled = 0 and ifnull(warehouse, '') != ''
-		order by posting_date desc, posting_time desc, creation desc
-		limit 1
+		select sle.warehouse, sum(sle.actual_qty) as qty
+		from `tabStock Ledger Entry` sle
+		where sle.batch_no = %s
+		  and sle.is_cancelled = 0
+		  and ifnull(sle.warehouse, '') != ''
+		group by sle.warehouse
+		having sum(sle.actual_qty) > 0.000001
+		order by
+			case when sle.warehouse like '%%Finished%%' then 0 else 1 end,
+			sum(sle.actual_qty) desc
 		""",
 		(batch_no,),
 		as_dict=1,
 	)
-	wh = str((row[0].warehouse if row else "") or "").strip()
-	if wh and "Finished" in wh and frappe.db.exists("Warehouse", wh):
+	for row in rows or []:
+		wh = str(row.warehouse or "").strip()
+		if not wh or not frappe.db.exists("Warehouse", wh):
+			continue
+		if company:
+			wh_co = str(frappe.db.get_value("Warehouse", wh, "company") or "").strip()
+			if wh_co and wh_co != company:
+				continue
 		return wh
+
+	# No positive stock — keep caller fallback (company FG default)
 	return fallback

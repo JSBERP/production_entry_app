@@ -1,8 +1,0 @@
-production_entry.patches.repair_istable_schema_columns
-production_entry.patches.ensure_parent_child_trace_fields
-production_entry.patches.add_slitting_unit_option
-production_entry.patches.add_vr_bopp_printing_unit_option
-production_entry.patches.resync_planning_unit_field_options
-production_entry.patches.ensure_slitting_spr_flag
-
-production_entry.patches.fix_planning_sheet_width_inch_2dp

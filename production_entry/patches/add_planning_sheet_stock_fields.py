@@ -52,6 +52,13 @@ def execute():
 					"insert_after": "custom_stock_warehouse",
 					"read_only": 1,
 				},
+				{
+					"fieldname": "custom_stock_batches",
+					"label": "Stock Rolls",
+					"fieldtype": "Small Text",
+					"insert_after": "custom_stock_company",
+					"read_only": 1,
+				},
 			],
 			"Planning sheet Item": [
 				{
@@ -86,6 +93,13 @@ def execute():
 					"insert_after": "custom_stock_warehouse",
 					"read_only": 1,
 				},
+				{
+					"fieldname": "custom_stock_batches",
+					"label": "Stock Rolls",
+					"fieldtype": "Small Text",
+					"insert_after": "custom_stock_company",
+					"read_only": 1,
+				},
 			],
 		},
 		ignore_validate=True,
@@ -98,7 +112,7 @@ def execute():
 
 
 def _update_movement_type_options():
-	opts = "Despatch\nTransfer"
+	opts = "Despatch\nTransfer\nStock"
 	for dt in ("Planning Table", "Planning sheet Item"):
 		cf = frappe.db.get_value(
 			"Custom Field",

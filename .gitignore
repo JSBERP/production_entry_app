@@ -106,3 +106,7 @@ venv.bak/
 *.compiled
 sites/
 node_modules/
+
+# Local ops archive (not for GitHub)
+_archive_pe_live_ops/
+

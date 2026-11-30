@@ -81,12 +81,14 @@ export async function addGsmMixRollLine({ sprName, itemCode, widthInch, batchNo,
   return res.message || {};
 }
 
-export async function saveGsmMixRollLine({ sprName, shift, rollPayload }) {
+export async function saveGsmMixRollLine({ sprName, shift, rollPayload, boardSlug, processScope }) {
   const res = await frappe.call({
     method: "production_entry.production_planning.unified_production_entry_api.save_gsm_roll_line",
     args: {
       spr_name: sprName,
       shift,
+      board_slug: boardSlug || "",
+      process_scope: processScope || "",
       roll_payload: JSON.stringify(rollPayload),
     },
   });
@@ -137,7 +139,8 @@ function _itemCodeWidthInch(itemCode) {
 /**
  * Next combination segment for Mix Roll "Add Roll Row".
  * Combination 46+42+38 → first row 46", second 42", third 38", fourth 46" again.
- * Picks the leftmost width that currently has the fewest rows (so a deleted 46" is filled before a second 42").
+ * Combination 23+23+16 → first 23", second 23", third 16" (duplicate widths fill left-to-right).
+ * Picks the leftmost width slot that currently has the fewest rows.
  */
 export function nextMixRollCombinationSlot(mixRow, existingRows = []) {
   const widths = mixRollWidthOptions(mixRow);
@@ -152,24 +155,32 @@ export function nextMixRollCombinationSlot(mixRow, existingRows = []) {
     };
   }
 
+  // Count each existing row against one slot. For duplicate widths (23+23+16),
+  // assign to the matching slot with the lowest count so far (leftmost on ties).
+  // Previously we always took the *last* equal match, so every 23" landed on
+  // slot 1 and slot 0 stayed empty — Add Roll Row then kept creating 23" forever.
   const counts = widths.map(() => 0);
   for (const row of existingRows || []) {
     const w = sprFlt(row.width_inch);
     if (w <= 0) {
       continue;
     }
-    let best = -1;
-    let bestDiff = 0.15;
+    const candidates = [];
     for (let i = 0; i < widths.length; i++) {
-      const d = Math.abs(widths[i] - w);
-      if (d <= bestDiff) {
-        best = i;
-        bestDiff = d;
+      if (Math.abs(widths[i] - w) <= 0.15) {
+        candidates.push(i);
       }
     }
-    if (best >= 0) {
-      counts[best] += 1;
+    if (!candidates.length) {
+      continue;
     }
+    let best = candidates[0];
+    for (const i of candidates) {
+      if (counts[i] < counts[best]) {
+        best = i;
+      }
+    }
+    counts[best] += 1;
   }
 
   const min = Math.min(...counts);
@@ -288,6 +299,8 @@ export function mapMixRollLineFromServer(line, mixMeta = {}) {
     gross_weight: line.gross_weight != null ? String(line.gross_weight) : "",
     planned_qty: line.planned_qty || 0,
     custom_core_width_mm: line.custom_core_width_mm || "",
+    custom_core_type: line.custom_core_type || line.core_type || "",
+    core_type: line.core_type || line.custom_core_type || "",
     custom_polybag_kgs: line.custom_polybag_kgs || 0,
     ...normalizeSpiDiameterCbm(line),
     // An empty row may already exist on an older draft SPR. It must remain
@@ -320,11 +333,14 @@ export function buildMixRollSavePayload(row) {
     gross_weight: gross,
     planned_qty: 0,
     custom_core_width_mm: row.custom_core_width_mm,
+    custom_core_type: row.custom_core_type || row.core_type || "",
+    core_type: row.core_type || row.custom_core_type || "",
     custom_polybag_kgs: row.custom_polybag_kgs,
     custom_diameter_inches: dia,
     custom_diameter: dia,
     custom_cbm_cubic_meters: cbm || sprFlt(row.custom_cbm_cubic_meters),
     custom_cbm: cbm || sprFlt(row.custom_cbm_cubic_meters),
+    custom_bay: row.custom_bay || "",
     party_code: row.party_code,
     row_locked: 1,
     row_ready_for_print: 1,
@@ -373,8 +389,16 @@ export const MIX_COLOR_GROUPS = [
   { keywords: ["LIGHT BEIGE", "BEIGE"], priority: 22, hex: "#F5F5DC" },
 ];
 
-export const MIX_QUALITY_OPTIONS = ["Virgin Mix", "Eco Mix", "Deluxe Mix"];
-export const MIX_CL_TYPE_OPTIONS = ["Color Mix", "Beige Mix", "White Mix", "Black Mix"];
+export const MIX_QUALITY_OPTIONS = ["VIRGIN MIX", "MID MIX", "LOW QUALITY MIX"];
+/** Colour Master names; codes 951/952/953/954 (= last 3 of MB - 1001951…954). */
+export const MIX_CL_TYPE_OPTIONS = [
+  "MB - White Mix",
+  "MB - Black Mix",
+  "MB - Color Mix",
+  "MB - Beige Mix",
+];
+export const MIX_QUALITY_DEFAULT = "VIRGIN MIX";
+export const MIX_CL_TYPE_DEFAULT = "MB - Color Mix";
 
 export const MIX_COLOR_OPTIONS = Array.from(
   new Set(MIX_COLOR_GROUPS.flatMap((g) => g.keywords || []))
@@ -414,21 +438,35 @@ export function suggestMixClType(color1, color2) {
   const u1 = String(color1 || "").toUpperCase();
   const u2 = String(color2 || "").toUpperCase();
   if (p1 <= 6 && p2 <= 6) {
-    return "White Mix";
+    return "MB - White Mix";
   }
   if (u1.includes("BLACK") && u2.includes("BLACK")) {
-    return "Black Mix";
+    return "MB - Black Mix";
   }
   if (u1.includes("BEIGE") || u2.includes("BEIGE")) {
-    return "Beige Mix";
+    return "MB - Beige Mix";
   }
   if (p1 === 90 && p2 === 90) {
-    return "Black Mix";
+    return "MB - Black Mix";
   }
   if ((p1 >= 95 && p1 <= 96) || (p2 >= 95 && p2 <= 96)) {
-    return "Beige Mix";
+    return "MB - Beige Mix";
   }
-  return "Color Mix";
+  return "MB - Color Mix";
+}
+
+export function suggestMixQuality(sourceQuality) {
+  const q = String(sourceQuality || "").toUpperCase();
+  if (q.includes("LOW QUALITY") || q.includes("LOW QUAL")) {
+    return "LOW QUALITY MIX";
+  }
+  if (q.includes("MID MIX") || q.includes("ECO") || q.includes("CLASSIC")) {
+    return "MID MIX";
+  }
+  if (q.includes("DELUXE")) {
+    return "LOW QUALITY MIX";
+  }
+  return "VIRGIN MIX";
 }
 
 export function mixShaftHint(unit, maxInches) {
@@ -439,6 +477,65 @@ export function mixShaftHint(unit, maxInches) {
   const fallback = { "Unit 1": 63, "Unit 2": 126, "Unit 3": 126, "Unit 4": 90 };
   const n = fallback[String(unit || "").trim()] || 0;
   return n ? `Max ${n}" total` : "";
+}
+
+/**
+ * Normalize shaft details to exact mix format: 32" + 32" + 32"
+ * Accepts messy input like 32+32+32 or 32"+ 32"+32 and returns the canonical string.
+ * Returns { ok, value, error }.
+ */
+export function formatMixShaftDetails(raw) {
+  const s = String(raw || "").trim();
+  if (!s) {
+    return { ok: false, value: "", error: "required" };
+  }
+  const parts = s
+    .split(/\+/)
+    .map((p) => String(p || "").trim())
+    .filter(Boolean);
+  if (!parts.length) {
+    return { ok: false, value: "", error: "required" };
+  }
+  const widths = [];
+  for (const part of parts) {
+    const cleaned = String(part).replace(/["″''′]/g, "").trim();
+    const m = cleaned.match(/^(\d+(?:\.\d+)?)$/);
+    if (!m) {
+      return { ok: false, value: s, error: "format" };
+    }
+    let n = m[1];
+    if (n.includes(".")) {
+      n = String(parseFloat(n));
+    }
+    widths.push(n);
+  }
+  const value = widths.map((w) => `${w}"`).join(" + ");
+  return { ok: true, value };
+}
+
+export function isValidMixShaftDetails(raw) {
+  const formatted = formatMixShaftDetails(raw);
+  if (!formatted.ok) {
+    return false;
+  }
+  // Exact canonical form only (spaces around + and inch marks).
+  return /^\d+(?:\.\d+)?"(?: \+ \d+(?:\.\d+)?")*$/.test(formatted.value);
+}
+
+/** Resolve Colour Master doc name → colour_name (uppercase) for Color Chart store. */
+export async function resolveColourMasterLabel(docName) {
+  const name = String(docName || "").trim();
+  if (!name) {
+    return "";
+  }
+  try {
+    const r = await frappe.db.get_value("Colour Master", name, ["colour_name", "name"]);
+    const msg = (r && r.message) || r || {};
+    const label = String(msg.colour_name || msg.name || name).trim();
+    return label.toUpperCase();
+  } catch (_e) {
+    return name.toUpperCase();
+  }
 }
 
 export async function fetchGsmMixRollFormOptions(unit, browse = {}) {

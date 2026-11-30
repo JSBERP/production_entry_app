@@ -64,7 +64,6 @@ function planning_sheet_has_bag_bom_rows(frm) {
 function planning_sheet_row_excluded_from_stock(row) {
 	const ic = (row.item_code || '').trim().toUpperCase();
 	const name = `${row.item_name || ''} ${row.item_code || ''} ${row.quality || ''}`.toUpperCase().replace(/[-\s]/g, '');
-	if (ic.startsWith('PB') || ic.includes('-PB-')) return true;
 	if (name.includes('OEKOTEX')) return true;
 	return false;
 }
@@ -73,6 +72,8 @@ function planning_sheet_is_stock_check_eligible(frm) {
 	const rows = [...(frm.doc.items || []), ...(frm.doc.planned_items || [])];
 	for (const r of rows) {
 		if (planning_sheet_row_excluded_from_stock(r)) continue;
+		const ic = (r.item_code || '').trim().toUpperCase();
+		if (ic.startsWith('PB') || ic.includes('-PB-')) return true;
 		if (PLANNING_STOCK_CHECK_PROCESSES.has(planning_sheet_item_process_prefix(r.item_code))) return true;
 	}
 	return false;
@@ -95,25 +96,49 @@ function planning_sheet_stock_format_qty(qty, uom) {
 	return u ? `${q} ${planning_sheet_stock_esc(u)}` : String(q);
 }
 
-function planning_sheet_stock_batches_html(batches) {
+function planning_sheet_stock_batches_html(batches, line, mode) {
 	if (!batches || !batches.length) {
 		return `<div class="text-muted small">${__('No batch stock found across warehouses.')}</div>`;
 	}
-	const rows = batches.map((b) => `
+	const isAuto = (mode || 'Manual') === 'Auto';
+	const rowId = planning_sheet_stock_esc(line.planning_table_row);
+	const locked = cint(line.stock_locked);
+	const disabled = (isAuto || locked) ? 'disabled' : '';
+	const prechecked = {};
+	(line.proposed_batches || []).forEach((b) => {
+		prechecked[`${b.batch_no}||${b.warehouse}`] = 1;
+	});
+	const rows = batches.map((b) => {
+		const key = `${b.batch_no}||${b.warehouse}`;
+		const checked = isAuto && prechecked[key] ? 'checked' : '';
+		return `
 		<tr>
+			<td style="width:28px;">
+				<input type="checkbox" class="stock-check-roll" data-row="${rowId}"
+					data-batch="${planning_sheet_stock_esc(b.batch_no)}"
+					data-warehouse="${planning_sheet_stock_esc(b.warehouse)}"
+					data-company="${planning_sheet_stock_esc(b.company)}"
+					data-qty="${flt(b.qty)}"
+					${checked} ${disabled}/>
+			</td>
 			<td>${planning_sheet_stock_esc(b.batch_no)}</td>
 			<td class="text-right">${flt(b.qty)}</td>
 			<td>${planning_sheet_stock_esc(b.warehouse)}</td>
 			<td>${planning_sheet_stock_esc(b.company_name || b.company)}</td>
-		</tr>
-	`).join('');
+		</tr>`;
+	}).join('');
+	const selectAll = (!isAuto && !locked) ? `
+		<input type="checkbox" class="stock-check-roll-all" data-row="${rowId}" title="${__('Select all rolls')}"/>
+	` : '';
 	return `
-		<table class="table table-bordered table-condensed table-sm" style="margin:4px 0 0;font-size:11px;">
+		<table class="table table-bordered table-condensed table-sm stock-check-rolls" style="margin:4px 0 0;font-size:11px;">
 			<thead><tr>
+				<th style="width:28px;">${selectAll}</th>
 				<th>${__('Batch')}</th><th>${__('Qty')}</th><th>${__('Warehouse')}</th><th>${__('Company')}</th>
 			</tr></thead>
 			<tbody>${rows}</tbody>
-		</table>`;
+		</table>
+		<div class="stock-check-roll-summary small" data-row="${rowId}" data-required="${flt(line.required_qty)}" style="margin-top:4px;"></div>`;
 }
 
 function planning_sheet_stock_build_inquiry_html(ctx, mode) {
@@ -124,7 +149,7 @@ function planning_sheet_stock_build_inquiry_html(ctx, mode) {
 			&nbsp;|&nbsp; ${__('Eligible rows')}: ${ctx.eligible_count || 0}
 			&nbsp;|&nbsp; ${__('Sufficient')}: ${ctx.sufficient_count || 0}
 		</p>
-		<p class="text-muted small">${__('Pick the item you already have in stock. That row and every earlier BOM row on the same order leave production. The next process stays open. Nothing is saved until you confirm.')}</p>`;
+		<p class="text-muted small">${__('Tick the rolls to use for each item. The selected weight can be above or below the required weight. Downstream BOM rows leave production. Nothing is saved until you confirm.')}</p>`;
 	for (const grp of (ctx.groups || [])) {
 		html += `<div class="stock-check-so-group" style="margin-bottom:12px;">
 			<h6 style="margin:8px 0 4px;">${__('SO line')}: ${planning_sheet_stock_esc(grp.sales_order_item)}</h6>`;
@@ -133,37 +158,17 @@ function planning_sheet_stock_build_inquiry_html(ctx, mode) {
 			const statusCls = line.sufficient ? 'text-success' : 'text-danger';
 			const statusTxt = line.sufficient ? __('Sufficient') : __('Short');
 			const locked = cint(line.stock_locked);
-			const checked = isAuto && line.sufficient ? 'checked' : '';
-			const disabled = isAuto ? 'disabled' : (locked ? 'disabled' : '');
-			const pick = line.proposed_batch || {};
 			html += `
 			<div class="stock-check-row border rounded p-2 mb-2" data-row="${rowId}">
-				<div class="row">
-					<div class="col-sm-1">${isAuto ? '' : `<input type="checkbox" class="stock-check-select" data-row="${rowId}" ${checked} ${disabled}/>`}</div>
-					<div class="col-sm-11">
-						<strong>${planning_sheet_stock_esc(line.item_code)}</strong>
-						<span class="badge badge-secondary">${planning_sheet_stock_esc(line.process)}</span>
-						${locked ? `<span class="badge badge-info">${__('Stock')}</span>` : ''}
-						<br>
-						<span class="small">${planning_sheet_stock_esc(line.item_name)}</span><br>
-						${__('Required')}: <strong>${planning_sheet_stock_format_qty(line.required_qty, line.uom)}</strong>
-						&nbsp;|&nbsp; ${__('Available (all sites)')}: <strong>${flt(line.available_qty)}</strong>
-						&nbsp;|&nbsp; <span class="${statusCls}">${statusTxt}</span>
-						${pick.batch_no ? `<br><span class="small text-muted">${__('Proposed')}: ${planning_sheet_stock_esc(pick.batch_no)} @ ${planning_sheet_stock_esc(pick.warehouse)} (${planning_sheet_stock_esc(pick.company_name || pick.company)})</span>` : ''}
-						${planning_sheet_stock_batches_html(line.batches)}
-						${!isAuto && (line.batches || []).length > 1 ? `
-							<div class="small" style="margin-top:4px;">
-								<label>${__('Pick batch')}</label>
-								<select class="form-control input-sm stock-check-batch-pick" data-row="${rowId}">
-									${(line.batches || []).map((b) => {
-										const sel = pick.batch_no === b.batch_no && pick.warehouse === b.warehouse ? 'selected' : '';
-										const label = `${b.batch_no} | ${flt(b.qty)} | ${b.warehouse} | ${b.company_name || b.company}`;
-										return `<option value="${planning_sheet_stock_esc(b.batch_no)}" data-warehouse="${planning_sheet_stock_esc(b.warehouse)}" data-company="${planning_sheet_stock_esc(b.company)}" ${sel}>${planning_sheet_stock_esc(label)}</option>`;
-									}).join('')}
-								</select>
-							</div>` : ''}
-					</div>
-				</div>
+				<strong>${planning_sheet_stock_esc(line.item_code)}</strong>
+				<span class="badge badge-secondary">${planning_sheet_stock_esc(line.process)}</span>
+				${locked ? `<span class="badge badge-info">${__('Stock')}</span>` : ''}
+				<br>
+				<span class="small">${planning_sheet_stock_esc(line.item_name)}</span><br>
+				${__('Required')}: <strong>${planning_sheet_stock_format_qty(line.required_qty, line.uom)}</strong>
+				&nbsp;|&nbsp; ${__('Available (all sites)')}: <strong>${flt(line.available_qty)}</strong>
+				&nbsp;|&nbsp; <span class="${statusCls}">${statusTxt}</span>
+				${planning_sheet_stock_batches_html(line.batches, line, mode)}
 			</div>`;
 		}
 		html += '</div>';
@@ -171,23 +176,69 @@ function planning_sheet_stock_build_inquiry_html(ctx, mode) {
 	return html;
 }
 
-function planning_sheet_stock_collect_selections($wrapper) {
-	const selections = [];
-	$wrapper.find('.stock-check-select:checked').each(function () {
-		const rowId = $(this).data('row');
-		const pick = $wrapper.find(`.stock-check-batch-pick[data-row="${rowId}"]`);
-		let batch_no = '';
-		let warehouse = '';
-		let company = '';
-		if (pick.length) {
-			const opt = pick.find('option:selected');
-			batch_no = opt.val() || '';
-			warehouse = opt.data('warehouse') || '';
-			company = opt.data('company') || '';
-		}
-		selections.push({ planning_table_row: rowId, batch_no, warehouse, company });
+function planning_sheet_stock_refresh_roll_totals($wrapper) {
+	$wrapper.find('.stock-check-roll-summary').each(function () {
+		const rowId = $(this).attr('data-row');
+		const required = flt($(this).attr('data-required'));
+		let selected = 0;
+		let count = 0;
+		const rolls = $wrapper.find(`.stock-check-roll[data-row="${rowId}"]`);
+		rolls.each(function () {
+			if ($(this).is(':checked')) {
+				selected += flt($(this).attr('data-qty'));
+				count += 1;
+			}
+		});
+		const enough = required > 0 && selected + 1e-9 >= required;
+		const cls = enough ? 'text-success' : 'text-muted';
+		$(this)
+			.removeClass('text-success text-muted text-danger')
+			.addClass(count && !enough ? 'text-danger' : cls)
+			.html(`${__('Selected')}: <strong>${flt(selected, 3)}</strong> / ${__('Required')}: <strong>${flt(required, 3)}</strong> (${count} ${__('rolls')})`);
+		const allOn = rolls.length > 0 && count === rolls.length;
+		$wrapper.find(`.stock-check-roll-all[data-row="${rowId}"]`).prop('checked', allOn);
 	});
-	return selections;
+}
+
+function planning_sheet_stock_bind_roll_checks($wrapper) {
+	$wrapper.off('.stockcheck');
+	$wrapper.on('change.stockcheck', '.stock-check-roll', function () {
+		planning_sheet_stock_refresh_roll_totals($wrapper);
+	});
+	$wrapper.on('change.stockcheck', '.stock-check-roll-all', function () {
+		const rowId = $(this).attr('data-row');
+		const on = $(this).is(':checked');
+		$wrapper.find(`.stock-check-roll[data-row="${rowId}"]`).prop('checked', on);
+		planning_sheet_stock_refresh_roll_totals($wrapper);
+	});
+	planning_sheet_stock_refresh_roll_totals($wrapper);
+}
+
+function planning_sheet_stock_collect_selections($wrapper) {
+	const byRow = {};
+	$wrapper.find('.stock-check-roll:checked').each(function () {
+		const el = $(this);
+		const rowId = el.attr('data-row');
+		if (!rowId) return;
+		if (!byRow[rowId]) {
+			byRow[rowId] = {
+				planning_table_row: rowId,
+				required_qty: flt($wrapper.find(`.stock-check-roll-summary[data-row="${rowId}"]`).attr('data-required')),
+				batches: [],
+			};
+		}
+		byRow[rowId].batches.push({
+			batch_no: el.attr('data-batch') || '',
+			warehouse: el.attr('data-warehouse') || '',
+			company: el.attr('data-company') || '',
+			qty: flt(el.attr('data-qty')),
+		});
+	});
+	return Object.keys(byRow).map((rowId) => {
+		const sel = byRow[rowId];
+		sel.selected_qty = sel.batches.reduce((sum, b) => sum + flt(b.qty), 0);
+		return sel;
+	});
 }
 
 function planning_sheet_stock_show_confirm_dialog(frm, preview, mode, selections, inquiryDialog) {
@@ -198,16 +249,18 @@ function planning_sheet_stock_show_confirm_dialog(frm, preview, mode, selections
 	}
 	let tableRows = '';
 	for (const pl of lines) {
-		const pick = pl.proposed_batch || {};
+		const picks = pl.proposed_batches || [];
+		const rollTxt = picks.length
+			? picks.map((b) => `${planning_sheet_stock_esc(b.batch_no)} (${flt(b.qty)}) @ ${planning_sheet_stock_esc(b.warehouse)}`).join('<br>')
+			: '—';
 		const cascade = (pl.cascade || []).map((c) => c.item_code).join(', ');
 		tableRows += `
 			<tr class="${pl.can_apply ? '' : 'text-muted'}">
 				<td>${pl.can_apply ? __('Yes') : __('No')}</td>
 				<td>${planning_sheet_stock_esc(pl.item_code)} (${planning_sheet_stock_esc(pl.process)})</td>
 				<td>${planning_sheet_stock_format_qty(pl.required_qty, pl.uom)}</td>
-				<td>${planning_sheet_stock_esc(pick.batch_no || '—')}</td>
-				<td>${planning_sheet_stock_esc(pick.warehouse || '—')}</td>
-				<td>${planning_sheet_stock_esc(pick.company_name || pick.company || '—')}</td>
+				<td>${flt(pl.selected_qty || 0)}</td>
+				<td class="small">${rollTxt}</td>
 				<td class="small">${planning_sheet_stock_esc(cascade || '—')}</td>
 			</tr>`;
 	}
@@ -218,11 +271,11 @@ function planning_sheet_stock_show_confirm_dialog(frm, preview, mode, selections
 			fieldtype: 'HTML',
 			fieldname: 'summary',
 			options: `
-				<p>${__('Review company, warehouse, and batch before saving. Downstream BOM rows will also be set to Stock.')}</p>
+				<p>${__('Review the selected rolls before saving. The selected weight can be above or below the required weight. Downstream BOM rows will also be set to Stock.')}</p>
 				<table class="table table-bordered table-condensed">
 					<thead><tr>
 						<th>${__('Apply')}</th><th>${__('Item')}</th><th>${__('Required')}</th>
-						<th>${__('Batch')}</th><th>${__('Warehouse')}</th><th>${__('Company')}</th><th>${__('Cascade')}</th>
+						<th>${__('Selected')}</th><th>${__('Rolls')}</th><th>${__('Cascade')}</th>
 					</tr></thead>
 					<tbody>${tableRows}</tbody>
 				</table>`,
@@ -232,7 +285,7 @@ function planning_sheet_stock_show_confirm_dialog(frm, preview, mode, selections
 			if (!preview.can_apply_any) {
 				frappe.msgprint({
 					title: __('Cannot apply'),
-					message: __('One or more rows have insufficient stock for the required quantity.'),
+					message: __('Select at least one roll before applying stock.'),
 					indicator: 'orange',
 				});
 				return;
@@ -326,14 +379,16 @@ function open_planning_sheet_stock_check_dialog(frm) {
 				fields: [{ fieldtype: 'HTML', fieldname: 'body' }],
 			});
 			const render = () => {
-				d.fields_dict.body.$wrapper.html(planning_sheet_stock_build_inquiry_html(ctx, mode));
+				const $body = d.fields_dict.body.$wrapper;
+				$body.html(planning_sheet_stock_build_inquiry_html(ctx, mode));
+				planning_sheet_stock_bind_roll_checks($body);
 			};
 			render();
 			d.set_primary_action(mode === 'Auto' ? __('Review eligible rows') : __('Review & Set Stock'), () => {
 				const isAuto = mode === 'Auto';
 				const selections = isAuto ? [] : planning_sheet_stock_collect_selections(d.fields_dict.body.$wrapper);
 				if (!isAuto && !selections.length) {
-					frappe.msgprint(__('Select at least one row.'));
+					frappe.msgprint(__('Select at least one roll.'));
 					return;
 				}
 				frappe.call({
@@ -365,7 +420,7 @@ function planning_sheet_apply_stock_grid_ui(frm, options) {
 		const cdt = grid.doctype;
 		const rows = frm.doc[table] || [];
 		const hasStock = rows.some((r) => cint(r.custom_stock_locked) || (r.custom_movement_type || '') === 'Stock');
-		['custom_stock_batch_no', 'custom_stock_warehouse', 'custom_stock_company'].forEach((fn) => {
+		['custom_stock_batch_no', 'custom_stock_warehouse', 'custom_stock_company', 'custom_stock_batches'].forEach((fn) => {
 			if (!frappe.meta.get_docfield(cdt, fn)) return;
 			try {
 				grid.update_docfield_property(fn, 'hidden', 0);

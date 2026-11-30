@@ -148,6 +148,12 @@
    "label": "Delivery Date (DOD)"
   },
   {
+   "fieldname": "custom_dispatch_through",
+   "fieldtype": "Data",
+   "in_standard_filter": 1,
+   "label": "Dispatch through"
+  },
+  {
    "fieldname": "ordered_date",
    "fieldtype": "Date",
    "label": "Ordered Date"

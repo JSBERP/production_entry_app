@@ -28,34 +28,103 @@ function clean_inch(val) {
     return (val || "").toString().replace(/[^\d.]/g, "");
 }
 
-// Load cache dynamically
+// Load cache from Core Size (incl. types → item_code) via GSM API
 function load_core_cache(callback) {
     frappe.call({
-        method: "frappe.client.get_list",
-        args: {
-            doctype: "Core Size",
-            // Do not request base_weight here — not permitted in get_list for this doctype.
-            // Piece weight is read from item_name ("2.44 KGS/PC") or fetched per-core below.
-            fields: ["name", "core_inch", "item_name"],
-            limit_page_length: 500
-        },
+        method: "production_entry.production_planning.unified_production_entry_api.get_gsm_core_width_options",
         callback: function(r) {
             CORE_CACHE = {};
             CORE_CACHE_FULL = {};
-            if (r.message) {
-                r.message.forEach(function(rec) {
-                    CORE_CACHE_FULL[rec.name] = rec;
-                    
-                    var num_key = clean_inch(rec.core_inch);
-                    if (num_key) CORE_CACHE[num_key] = rec.name;
-                    var name_key = clean_inch(rec.name);
-                    if (name_key && !CORE_CACHE[name_key]) CORE_CACHE[name_key] = rec.name;
-                });
-            }
+            (r.message || []).forEach(function(rec) {
+                var name = rec.core_size || rec.value || rec.name || "";
+                if (!name) return;
+                CORE_CACHE_FULL[name] = {
+                    name: name,
+                    core_inch: rec.core_inch,
+                    item_code: rec.item_code || "",
+                    item_name: rec.label || name,
+                    base_weight: flt(rec.base_weight_kgs),
+                    types: rec.types || []
+                };
+                var num_key = clean_inch(rec.core_inch || name);
+                if (num_key) CORE_CACHE[num_key] = name;
+                var name_key = clean_inch(name);
+                if (name_key && !CORE_CACHE[name_key]) CORE_CACHE[name_key] = name;
+            });
             console.log("CORE DEBUG: Cache Loaded", CORE_CACHE);
             if (callback) callback();
+        },
+        error: function() {
+            // Fallback: header fields only
+            frappe.call({
+                method: "frappe.client.get_list",
+                args: {
+                    doctype: "Core Size",
+                    // item_name/item_code may exist as DB columns but are not DocFields —
+                    // client.get_list rejects them ("Field not permitted in query").
+                    fields: ["name", "core_inch"],
+                    limit_page_length: 500
+                },
+                callback: function(r2) {
+                    CORE_CACHE = {};
+                    CORE_CACHE_FULL = {};
+                    (r2.message || []).forEach(function(rec) {
+                        CORE_CACHE_FULL[rec.name] = {
+                            name: rec.name,
+                            core_inch: rec.core_inch,
+                            item_name: rec.name,
+                            item_code: ""
+                        };
+                        var num_key = clean_inch(rec.core_inch);
+                        if (num_key) CORE_CACHE[num_key] = rec.name;
+                        var name_key = clean_inch(rec.name);
+                        if (name_key && !CORE_CACHE[name_key]) CORE_CACHE[name_key] = rec.name;
+                    });
+                    if (callback) callback();
+                }
+            });
         }
     });
+}
+
+/** Resolve core Item from Core Size + selected type (not hardcoded PC- codes). */
+function resolve_core_item_for_row(row) {
+    if (row.core_item_code) {
+        return {
+            item_code: row.core_item_code,
+            item_name: row.core_item_name || row.custom_core_width_mm || ""
+        };
+    }
+    var core_id = row.custom_core_width_mm || get_core_name_for_width(flt(row.width_inch));
+    var cached = core_id ? CORE_CACHE_FULL[core_id] : null;
+    var type_key = String(row.custom_core_type || row.core_type || "").trim().toUpperCase();
+
+    if (cached && (cached.types || []).length && type_key) {
+        for (var i = 0; i < cached.types.length; i++) {
+            var t = cached.types[i] || {};
+            var label = String(t.label || "").trim().toUpperCase();
+            var value = String(t.value || "").trim().toUpperCase();
+            var diaType = (String(t.dia || "") + " - " + String(t.core_type || "")).trim().toUpperCase();
+            if (type_key === label || type_key === value || type_key === diaType ||
+                label.indexOf(type_key) >= 0 || type_key.indexOf(label) >= 0) {
+                if (t.item_code) {
+                    return {
+                        item_code: t.item_code,
+                        item_name: t.item_name || cached.item_name || core_id,
+                        base_weight: flt(t.base_weight_kgs) || null
+                    };
+                }
+            }
+        }
+    }
+    if (cached && cached.item_code) {
+        return {
+            item_code: cached.item_code,
+            item_name: cached.item_name || core_id,
+            base_weight: flt(cached.base_weight) || null
+        };
+    }
+    return { item_code: "", item_name: core_id || "" };
 }
 
 function get_core_name_for_width(width) {
@@ -103,6 +172,12 @@ function get_unit_max_base_weight(unit_max_inch) {
 }
 
 function get_selected_core_base_weight(row, item_name) {
+    // 0) Matched Core Size type base weight (e.g. 3" Normal → 1.1)
+    var resolved = resolve_core_item_for_row(row);
+    if (resolved && resolved.base_weight != null && flt(resolved.base_weight) > 0) {
+        return flt(resolved.base_weight);
+    }
+
     // 1) Cached Core Size — base_weight if already loaded, else "2.44 KGS/PC" from item_name
     var from_link = resolve_core_base_weight_from_cache(row.custom_core_width_mm);
     if (from_link != null) return from_link;
@@ -428,7 +503,11 @@ frappe.ui.form.on("Shaft Production Run Item", {
     custom_core_width_mm: function(frm, cdt, cdn) { calculate_net_weight(frm, cdt, cdn); },
     custom_polybag_kgs: function(frm, cdt, cdn) { calculate_net_weight(frm, cdt, cdn); },
     custom_box_weight_kgs: function(frm, cdt, cdn) { calculate_net_weight(frm, cdt, cdn); },
-    custom_bora_weight_kgs: function(frm, cdt, cdn) { calculate_net_weight(frm, cdt, cdn); }
+    custom_bora_weight_kgs: function(frm, cdt, cdn) { calculate_net_weight(frm, cdt, cdn); },
+    custom_insert_core: function(frm, cdt, cdn) { calculate_net_weight(frm, cdt, cdn); },
+    custom_insert_core_width_mm: function(frm, cdt, cdn) { calculate_net_weight(frm, cdt, cdn); },
+    custom_insert_core_type: function(frm, cdt, cdn) { calculate_net_weight(frm, cdt, cdn); },
+    custom_insert_core_base_weight_kgs: function(frm, cdt, cdn) { calculate_net_weight(frm, cdt, cdn); }
 });
 
 function calculate_net_weight(frm, cdt, cdn) {
@@ -467,7 +546,25 @@ function calculate_net_weight(frm, cdt, cdn) {
         var polybag_weight = flt(row.custom_polybag_kgs) || 0;
         var box_weight = flt(row.custom_box_weight_kgs) || 0;
         var bora_weight = flt(row.custom_bora_weight_kgs) || 0;
-        var calculated_net_weight = flt(flt(row.gross_weight) - core_weight - polybag_weight - box_weight - bora_weight, 2);
+        var insert_core_weight = 0;
+        if (cint(row.custom_insert_core)) {
+            var ic_base = flt(row.custom_insert_core_base_weight_kgs) || 0;
+            var ic_label = String(row.custom_insert_core_width_mm || "");
+            var ic_inch = 0;
+            var ic_mm = 0;
+            var mInch = ic_label.match(/(\d+(?:\.\d+)?)\s*["”]/);
+            if (mInch) ic_inch = flt(mInch[1]);
+            var mMm = ic_label.match(/(\d+(?:\.\d+)?)\s*MM\b/i);
+            if (mMm) ic_mm = flt(mMm[1]);
+            var ic_raw = 0;
+            if (ic_inch > 0 && ic_base > 0) ic_raw = (ic_inch / 63) * ic_base;
+            else if (ic_mm > 0 && ic_base > 0) ic_raw = (ic_mm / 1600) * ic_base;
+            if (ic_raw > 0) insert_core_weight = ic_raw * 2;
+        }
+        var calculated_net_weight = flt(
+            flt(row.gross_weight) - core_weight - polybag_weight - box_weight - bora_weight - insert_core_weight,
+            2
+        );
         
         if (flt(row.net_weight, 2) !== calculated_net_weight) {
             frappe.model.set_value(cdt, cdn, "net_weight", calculated_net_weight);
@@ -478,14 +575,12 @@ function calculate_net_weight(frm, cdt, cdn) {
     };
 
     if (!item_name && core_id) {
-        frappe.db.get_value("Core Size", core_id, "item_name", function(r) {
-            var fetched = (r && r.message && r.message.item_name) ? r.message.item_name : "";
-            if (fetched) {
-                if (!CORE_CACHE_FULL[core_id]) CORE_CACHE_FULL[core_id] = {};
-                CORE_CACHE_FULL[core_id].item_name = fetched;
-            }
-            process_calculation(fetched);
-        });
+        // Core Size has no DocField `item_name` — do not frappe.db.get_value it
+        // (client API throws "Field not permitted in query: item_name").
+        var fetched = core_id;
+        if (!CORE_CACHE_FULL[core_id]) CORE_CACHE_FULL[core_id] = {};
+        CORE_CACHE_FULL[core_id].item_name = fetched;
+        process_calculation(fetched);
     } else {
         process_calculation(item_name);
     }
@@ -597,9 +692,10 @@ function calculate_aggregate_totals(frm) {
                 var cores = bom_items.filter(function(i) {
                     var ic = i.item_code || "";
                     var iname = i.item_name || "";
-                    return ic.indexOf("PC -") !== -1 || 
-                           iname.indexOf("KGS/") !== -1 || 
-                           iname.indexOf("KGS /") !== -1 || 
+                    return ic.indexOf("PC -") !== -1 ||
+                           ic.indexOf("NC -") !== -1 ||
+                           iname.indexOf("KGS/") !== -1 ||
+                           iname.indexOf("KGS /") !== -1 ||
                            iname.toLowerCase().indexOf("core") !== -1;
                 });
                 all_core_items = all_core_items.concat(cores);
@@ -696,17 +792,13 @@ function calculate_aggregate_totals(frm) {
         
         var selected_inch = resolve_selected_core_inch(row, width);
 
-        var ic = row.core_item_code;
-        var name = row.core_item_name || row.custom_core_width_mm;
-        
-        // Map item by selected core width (not shaft width) so 118" on a 126" unit stays on the 118" core item
-        if (!ic) {
-            var map_inch = selected_inch || width;
-            if (map_inch <= 63) { ic = "PC - 1005307"; name = "63\""; }
-            else if (map_inch <= 85) { ic = "PC - 1005158"; name = "85\""; }
-            else if (map_inch <= 90) { ic = "PC - 1005308"; name = "90\""; }
-            else if (map_inch <= 118) { ic = "PC - 1005161"; name = "118\""; }
-            else { ic = "PC - 1005309"; name = "126\""; }
+        // Prefer Core Size header / type item (NC - …), never hardcoded PC - legacy codes
+        var resolved = resolve_core_item_for_row(row);
+        var ic = resolved.item_code || row.core_item_code || "";
+        var name = resolved.item_name || row.core_item_name || row.custom_core_width_mm || "";
+        if (ic && !row.core_item_code) {
+            row.core_item_code = ic;
+            row.core_item_name = name;
         }
         
         if (ic) {
@@ -742,12 +834,27 @@ function calculate_aggregate_totals(frm) {
     });
 
     var existing_details = frm.doc.custom_core_details || [];
+    var changed = false;
+
+    // Drop legacy / invalid PC- core rows (Item may no longer exist) so submit is not blocked
+    var cleaned = [];
+    (existing_details || []).forEach(function(row) {
+        var ci = String(row.core_item || "");
+        if (ci.indexOf("PC -") === 0 || ci.indexOf("PC-") === 0) {
+            changed = true;
+            return;
+        }
+        cleaned.push(row);
+    });
+    if (cleaned.length !== (existing_details || []).length) {
+        frm.doc.custom_core_details = cleaned;
+        existing_details = cleaned;
+    }
+
     var existing_map = {};
     existing_details.forEach(function(row) {
         existing_map[row.core_item] = row;
     });
-
-    var changed = false;
     
     // 1. Process matching and new rows
     Object.keys(totals).forEach(function(ic) {

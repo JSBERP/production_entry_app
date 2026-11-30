@@ -15,6 +15,8 @@ def execute():
 					"options": "Company",
 					"insert_after": "company",
 					"read_only": 0,
+					# Destination company must not block STE read via User Permissions
+					"ignore_user_permissions": 1,
 				}
 			]
 		},

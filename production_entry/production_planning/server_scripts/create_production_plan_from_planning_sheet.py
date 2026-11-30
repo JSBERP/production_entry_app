@@ -17,6 +17,31 @@ ps = frappe.get_doc("Planning sheet", planning_sheet)
 
 party_code = str(ps.party_code).strip() if ps.party_code else ""
 sales_order = str(ps.sales_order).strip() if ps.sales_order else ""
+industry = str(ps.get("custom_industry") or "").strip()
+industry_type = str(ps.get("custom_industry_type") or "").strip()
+# Fall back to Sales Order industry when Planning Sheet fields are blank
+if (not industry or not industry_type) and sales_order and frappe.db.exists("Sales Order", sales_order):
+	so_ind = frappe.db.get_value(
+		"Sales Order",
+		sales_order,
+		["custom_industry", "custom_industry_type"],
+		as_dict=True,
+	) or {}
+	if not industry:
+		industry = str(so_ind.get("custom_industry") or "").strip()
+	if not industry_type:
+		industry_type = str(so_ind.get("custom_industry_type") or "").strip()
+	ps_fix = {}
+	if industry and not str(ps.get("custom_industry") or "").strip():
+		ps_fix["custom_industry"] = industry
+	if industry_type and not str(ps.get("custom_industry_type") or "").strip():
+		ps_fix["custom_industry_type"] = industry_type
+	if ps_fix:
+		frappe.db.set_value("Planning sheet", ps.name, ps_fix, update_modified=False)
+		if "custom_industry" in ps_fix:
+			ps.set("custom_industry", ps_fix["custom_industry"])
+		if "custom_industry_type" in ps_fix:
+			ps.set("custom_industry_type", ps_fix["custom_industry_type"])
 company = frappe.db.get_default("company") or frappe.db.get_value("Global Defaults", None, "default_company")
 today = frappe.utils.nowdate()
 
@@ -72,6 +97,8 @@ for key in group_map:
         pp.flags.ignore_mandatory = True
         pp.set("po_items", [])
         pp.custom_plan_code = ", ".join(plan_codes)
+        pp.custom_industry = industry
+        pp.custom_industry_type = industry_type
         updated.append(pp.name)
         all_pp_list.append(pp.name)
     else:
@@ -86,6 +113,8 @@ for key in group_map:
         pp.custom_quality = quality_val
         pp.custom_color = color_val
         pp.custom_plan_code = ", ".join(plan_codes)
+        pp.custom_industry = industry
+        pp.custom_industry_type = industry_type
         pp.insert(ignore_permissions=True)
         created.append(pp.name)
         all_pp_list.append(pp.name)
@@ -105,29 +134,103 @@ for key in group_map:
             bom = frappe.db.get_value("BOM", {"item": item_code, "is_active": 1}, "name")
         item_uom = frappe.db.get_value("Item", item_code, "stock_uom") or "Kg"
 
-        pp.append(
-            "po_items",
-            {
-                "item_code": item_code,
-                "bom_no": bom,
-                "planned_qty": planned_qty,
-                "uom": item_uom,
-                "stock_uom": item_uom,
-                "sales_order": sales_order,
-                "sales_order_item": str(r.sales_order_item or "").strip(),
-                "description": r.description or r.item_name,
-                "custom_party_code": party_code,
-                "custom_unit": unit_val,
-                "custom_quality": quality_val,
-                "custom_color": r.color or "",
-                "custom_planning_sheet": ps.name,
-                "custom_gsm": float(r.gsm or 0),
-                "custom_width_": float(r.width_inch or 0),
-                "custom_meterperroll": float(r.meter_per_roll or 0),
-                "custom_weight_per_roll": float(r.weight_per_roll or 0),
-                "custom_no_of_rolls": int(r.no_of_rolls or 0),
-            },
-        )
+        soi = str(r.sales_order_item or "").strip()
+        # Use .get() — getattr is blocked in Server Script safe_exec
+        size_inch = str(r.get("custom_size_in_inch") or "").strip()
+        size_mm = str(r.get("custom_size_in_mm") or "").strip()
+        sheets_pcs = str(
+            r.get("custom_no_of_sheets_pcs")
+            or r.get("custom_no_of_sheets")
+            or ""
+        ).strip()
+        grams = float(r.get("custom_grams_per_sheet_kgs") or 0)
+        process = str(r.get("custom_process") or "").strip()
+        purpose = str(r.get("custom_purpose") or "").strip()
+        # Fallback from Sales Order Item (and its Quotation Item) — no app imports (Server Script safe)
+        if soi and frappe.db.exists("Sales Order Item", soi):
+            soi_row = frappe.db.get_value(
+                "Sales Order Item",
+                soi,
+                [
+                    "custom_size_in_inch",
+                    "custom_size_in_mm",
+                    "custom_no_of_sheets_pcs",
+                    "custom_grams_per_sheet_kgs",
+                    "custom_process",
+                    "quotation_item",
+                ],
+                as_dict=True,
+            ) or {}
+            if not size_inch:
+                size_inch = str(soi_row.get("custom_size_in_inch") or "").strip()
+            if not size_mm:
+                size_mm = str(soi_row.get("custom_size_in_mm") or "").strip()
+            if not sheets_pcs:
+                sheets_pcs = str(soi_row.get("custom_no_of_sheets_pcs") or "").strip()
+            if grams <= 0:
+                grams = float(soi_row.get("custom_grams_per_sheet_kgs") or 0)
+            if not process:
+                process = str(soi_row.get("custom_process") or "").strip()
+            qi = str(soi_row.get("quotation_item") or "").strip()
+            if qi and frappe.db.exists("Quotation Item", qi) and (
+                not size_inch or not size_mm or not sheets_pcs or grams <= 0 or not process
+            ):
+                qi_row = frappe.db.get_value(
+                    "Quotation Item",
+                    qi,
+                    [
+                        "custom_size_in_inch",
+                        "custom_size_in_mm",
+                        "custom_no_of_sheets_pcs",
+                        "custom_grams_per_sheet_kgs",
+                        "custom_process",
+                    ],
+                    as_dict=True,
+                ) or {}
+                if not size_inch:
+                    size_inch = str(qi_row.get("custom_size_in_inch") or "").strip()
+                if not size_mm:
+                    size_mm = str(qi_row.get("custom_size_in_mm") or "").strip()
+                if not sheets_pcs:
+                    sheets_pcs = str(qi_row.get("custom_no_of_sheets_pcs") or "").strip()
+                if grams <= 0:
+                    grams = float(qi_row.get("custom_grams_per_sheet_kgs") or 0)
+                if not process:
+                    process = str(qi_row.get("custom_process") or "").strip()
+
+        poi = {
+            "item_code": item_code,
+            "bom_no": bom,
+            "planned_qty": planned_qty,
+            "uom": item_uom,
+            "stock_uom": item_uom,
+            "sales_order": sales_order,
+            "sales_order_item": soi,
+            "description": r.description or r.item_name,
+            "custom_party_code": party_code,
+            "custom_unit": unit_val,
+            "custom_quality": quality_val,
+            "custom_color": r.color or "",
+            "custom_planning_sheet": ps.name,
+            "custom_gsm": float(r.gsm or 0),
+            "custom_width_": float(r.width_inch or 0),
+            "custom_meterperroll": float(r.meter_per_roll or 0),
+            "custom_weight_per_roll": float(r.weight_per_roll or 0),
+            "custom_no_of_rolls": int(r.no_of_rolls or 0),
+        }
+        if size_inch:
+            poi["custom_size_in_inch"] = size_inch
+        if size_mm:
+            poi["custom_size_in_mm"] = size_mm
+        if sheets_pcs:
+            poi["custom_no_of_sheets_pcs"] = sheets_pcs
+        if grams > 0:
+            poi["custom_grams_per_sheet_kgs"] = grams
+        if process:
+            poi["custom_process"] = process
+        if purpose:
+            poi["custom_purpose"] = purpose
+        pp.append("po_items", poi)
 
     pp.save(ignore_permissions=True)
 

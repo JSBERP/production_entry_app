@@ -2,6 +2,7 @@
  * Shared roll-line calculations for SPR form and GSM Production Entry.
  * Keep in sync with shaft_production_run.js gross_weight / produced_gsm logic.
  */
+// insert-core-net-fix-20261118c
 
 export function sprFlt(v) {
 	const n = parseFloat(v);
@@ -85,7 +86,7 @@ function cint(v) {
 	return Number.isFinite(n) ? n : 0;
 }
 
-export function sprCalcCoreWeightKg(width, grossWeight, coreWidthMmOrItem, coreOptions) {
+export function sprCalcCoreWeightKg(width, grossWeight, coreWidthMmOrItem, coreOptions, baseWeightOverride) {
 	const widthInch = sprFlt(width);
 	if (widthInch <= 0) {
 		return 0;
@@ -99,8 +100,14 @@ export function sprCalcCoreWeightKg(width, grossWeight, coreWidthMmOrItem, coreO
 			String(o.core_size) === key ||
 			String(o.label) === key
 	);
-	if (opt && sprFlt(opt.core_inch) > 0 && sprFlt(opt.base_weight_kgs) > 0) {
-		return (widthInch / sprFlt(opt.core_inch)) * sprFlt(opt.base_weight_kgs);
+	const hasOverride =
+		baseWeightOverride !== undefined && baseWeightOverride !== null && baseWeightOverride !== "";
+	const baseWeight = hasOverride ? sprFlt(baseWeightOverride) : sprFlt(opt && opt.base_weight_kgs);
+	if (hasOverride && baseWeight <= 0) {
+		return 0;
+	}
+	if (opt && sprFlt(opt.core_inch) > 0 && baseWeight > 0) {
+		return (widthInch / sprFlt(opt.core_inch)) * baseWeight;
 	}
 	// Legacy fallback when Core Size master data is unavailable
 	const gw = sprFlt(grossWeight);
@@ -159,18 +166,114 @@ export function sprCoreBaseWeightKgs(coreWidthMmOrItem, coreOptions) {
 	return opt ? sprFlt(opt.base_weight_kgs) : 0;
 }
 
+/**
+ * Insert Core deduction: (insert_inch / 63) * base_wt * 2
+ * or (insert_mm / 1600) * base_wt * 2 when only mm is known.
+ * Dimension comes from Insert Core Width master (e.g. 3.86" - 98 MM), not fabric width.
+ *
+ * Parse from the name/label text first — do NOT trust opt.width_mm from fabric core
+ * presets (those map small insert sizes like 3.86" to 1500mm incorrectly).
+ */
+export function sprParseInsertCoreDims(labelOrName, opt) {
+	const text = String(labelOrName || opt?.label || opt?.value || opt?.core_size || "");
+	let inch = 0;
+	let mm = 0;
+	const mInch = text.match(/(\d+(?:\.\d+)?)\s*["”]/);
+	if (mInch) {
+		inch = sprFlt(mInch[1]);
+	}
+	const mMm = text.match(/(\d+(?:\.\d+)?)\s*MM\b/i);
+	if (mMm) {
+		mm = sprFlt(mMm[1]);
+	}
+	// Fallback: Core Size.core_inch when it looks like an insert size (not fabric 63–126)
+	const optInch = sprFlt(opt?.core_inch);
+	if (!(inch > 0) && optInch > 0 && optInch < 50) {
+		inch = optInch;
+	}
+	// Plain numeric key / leading number (e.g. "3.86" without quote char)
+	if (!(inch > 0) && !(mm > 0)) {
+		const leading = sprFlt(text);
+		if (leading > 0 && leading < 50) {
+			inch = leading;
+		}
+	}
+	return { inch, mm, text };
+}
+
+export function sprCalcInsertCoreWeightKg(row) {
+	if (!cint(row?.custom_insert_core)) {
+		return 0;
+	}
+	const key = String(row?.custom_insert_core_width_mm || "");
+	if (!key) {
+		return 0;
+	}
+	const opts = row?.insert_core_width_options || row?.core_width_options || [];
+	const opt = (opts || []).find(
+		(o) =>
+			String(o.value) === key ||
+			String(o.item_code) === key ||
+			String(o.core_size) === key ||
+			String(o.label) === key
+	);
+	// Base wt: row field first, else selected type on the Core Size option (UI display path)
+	let base = sprFlt(row?.custom_insert_core_base_weight_kgs);
+	if (!(base > 0)) {
+		const typeKey = String(row?.insert_core_type || row?.custom_insert_core_type || "");
+		const types = opt?.types || [];
+		let picked = types.find((t) => t.value === typeKey || t.label === typeKey);
+		if (!picked && typeKey) {
+			for (const o of opts || []) {
+				picked = (o.types || []).find((t) => t.value === typeKey || t.label === typeKey);
+				if (picked) {
+					break;
+				}
+			}
+		}
+		base = sprFlt(picked?.base_weight_kgs);
+	}
+	if (!(base > 0)) {
+		return 0;
+	}
+	const dims = sprParseInsertCoreDims(key, opt);
+	let raw = 0;
+	if (dims.inch > 0) {
+		raw = (dims.inch / 63) * base;
+	} else if (dims.mm > 0) {
+		raw = (dims.mm / 1600) * base;
+	}
+	if (!(raw > 0)) {
+		return 0;
+	}
+	return raw * 2;
+}
+
 export function sprCalcNetFromGross(row) {
 	const gw = sprNormalizeGrossWeightInput(row?.gross_weight);
 	if (gw <= 0) {
 		return 0;
 	}
+	// Sheet cutting: Net = Gross − Weight per Bora
+	const boraWt = sprFlt(row?.custom_weight_per_bora);
+	if (boraWt > 0 || row?.custom_bora) {
+		const netVal = gw - boraWt;
+		return sprRoundNetWeightKg(netVal > 0 ? netVal : 0);
+	}
 	const width = sprEffectiveWidthInch(row);
 	if (width <= 0) {
 		return 0;
 	}
-	const coreWeight = sprCalcCoreWeightKg(width, gw, row?.custom_core_width_mm, row?.core_width_options);
+	const coreWeight = sprCalcCoreWeightKg(
+		width,
+		gw,
+		row?.custom_core_width_mm,
+		row?.core_width_options,
+		row?.core_base_weight_kgs
+	);
 	const polybag = sprFlt(row?.custom_polybag_kgs);
-	const calcNet = gw - coreWeight - polybag;
+	const insertCore = sprCalcInsertCoreWeightKg(row);
+	const calcNet = gw - coreWeight - polybag - insertCore;
 	const netVal = calcNet > 0 ? calcNet : gw - polybag > 0 ? gw - polybag : gw;
 	return sprRoundNetWeightKg(netVal);
 }

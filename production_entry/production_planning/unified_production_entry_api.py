@@ -211,11 +211,6 @@ def _find_draft_spr_for_pp(pp_id: str, unit=None, run_date=None, shift=None, ser
 		)
 		if found:
 			return found
-	# Same date+shift SPR tagged with a different unit (e.g. UNIT 3 vs Unit 4).
-	if run_d and shift:
-		found = _lookup({"production_plan": pp_id, "docstatus": 0, "run_date": run_d, "shift": shift})
-		if found:
-			return found
 	if unit:
 		found = _lookup({"production_plan": pp_id, "docstatus": 0, "custom_unit": unit})
 		if found:
@@ -232,8 +227,12 @@ def _find_draft_spr_for_pp(pp_id: str, unit=None, run_date=None, shift=None, ser
 			limit=20,
 		) or []
 		for sn in rows:
-			if _spr_draft_uses_batch_prefix(sn, prefix):
-				return sn
+			if not _spr_draft_uses_batch_prefix(sn, prefix):
+				continue
+			other_unit = _cstr(frappe.db.get_value("Shaft Production Run", sn, "custom_unit")).strip()
+			if other_unit and unit and not _gsm_units_match(other_unit, unit):
+				continue
+			return sn
 	if unit:
 		# No same-unit draft and no shift-batch match — do not steal another unit's SPR.
 		return None
@@ -314,8 +313,58 @@ def ping_gsm_desk_session():
 
 
 _GSM_SHIFT_SESSION_DOCTYPE = "GSM Shift Session"
-_SHIFT_WISE_ENTRY_DOCTYPE = "Shift Wise Production Entry"
+# Default / fabric GSM close-shift target. Process pages override via board_slug / process_scope.
+_SHIFT_WISE_ENTRY_DOCTYPE = "Fabric - Shift Report"
+_SHIFT_REPORT_BY_SCOPE = {
+	"only_100": "Fabric - Shift Report",
+	"lamination_only": "Lamination - Shift Report",
+	"slitting_only": "Slitting - Shift Report",
+	"rewinding_only": "Rewinding - Shift Report",
+	"printing_only": "Flexo Printing - Shift Report",
+	"sheet_cutting_only": "Sheet Cutting - Shift Report",
+	"sheet_cutting": "Sheet Cutting - Shift Report",
+}
+_SHIFT_REPORT_BY_BOARD = {
+	"gsm-production-entry": "Fabric - Shift Report",
+	"lamination-production-entry": "Lamination - Shift Report",
+	"slitting-production-entry": "Slitting - Shift Report",
+	"rewinding-production-entry": "Rewinding - Shift Report",
+	"flexo-printing-production-entry": "Flexo Printing - Shift Report",
+	"sheet-cutting-production-entry": "Sheet Cutting - Shift Report",
+}
 _GSM_SHIFT_LABELS = ("Day Shift", "Night Shift")
+
+
+def _resolve_shift_report_doctype(process_scope=None, board_slug=None, unit=None) -> str:
+	"""Map production-entry page → process Shift Report DocType (never the removed legacy name)."""
+	scope = _cstr(process_scope).strip()
+	slug = _cstr(board_slug).strip().lower().replace("_", "-")
+	unit_u = _cstr(unit).strip().upper()
+	if scope in _SHIFT_REPORT_BY_SCOPE:
+		dt = _SHIFT_REPORT_BY_SCOPE[scope]
+	elif slug in _SHIFT_REPORT_BY_BOARD:
+		dt = _SHIFT_REPORT_BY_BOARD[slug]
+	elif "SLITTING" in unit_u:
+		dt = "Slitting - Shift Report"
+	elif "LAMINATION" in unit_u or "LAMINAT" in unit_u:
+		dt = "Lamination - Shift Report"
+	elif "REWIND" in unit_u:
+		dt = "Rewinding - Shift Report"
+	elif "PRINTING" in unit_u or "FLEXO" in unit_u:
+		dt = "Flexo Printing - Shift Report"
+	elif "SHEET" in unit_u and "CUT" in unit_u:
+		dt = "Sheet Cutting - Shift Report"
+	else:
+		dt = _SHIFT_WISE_ENTRY_DOCTYPE
+	# Never redirect to the retired alias.
+	if dt in ("Shift Wise Production Entry", "shift-wise-production-entry"):
+		dt = _SHIFT_WISE_ENTRY_DOCTYPE
+	for candidate in (dt, _SHIFT_WISE_ENTRY_DOCTYPE, "Fabric - Shift Report"):
+		if candidate and frappe.db.exists("DocType", candidate):
+			return candidate
+	return dt
+
+
 _GSM_REOPEN_REASONS = (
 	"Accidental submit",
 	"Missed rolls / incomplete entry",
@@ -609,19 +658,27 @@ def _gsm_employee_id_and_name(employee) -> tuple[str, str]:
 	return emp_id, emp_name
 
 
-def _gsm_shift_wise_set_person_fields(opts: dict, emp_id: str, id_fields: tuple, name_fields: tuple) -> None:
+def _gsm_shift_wise_set_person_fields(
+	opts: dict,
+	emp_id: str,
+	id_fields: tuple,
+	name_fields: tuple,
+	*,
+	shift_doctype: str | None = None,
+) -> None:
 	"""Write Employee ID onto link/id fields and display name onto name fields.
 
-	Shift Wise Production Entry uses custom_operator1 / custom_supervisor1 / coordinator
+	Shift Report doctypes use custom_operator1 / custom_supervisor1 / coordinator
 	for Employee links; custom_operator / custom_supervisor / coordinator_name for names.
 	"""
 	emp_id, emp_name = _gsm_employee_id_and_name(emp_id)
 	if not emp_id and not emp_name:
 		return
 	meta = None
-	if frappe.db.exists("DocType", _SHIFT_WISE_ENTRY_DOCTYPE):
+	target_dt = _cstr(shift_doctype).strip() or _SHIFT_WISE_ENTRY_DOCTYPE
+	if frappe.db.exists("DocType", target_dt):
 		try:
-			meta = frappe.get_meta(_SHIFT_WISE_ENTRY_DOCTYPE)
+			meta = frappe.get_meta(target_dt)
 		except Exception:
 			meta = None
 
@@ -665,8 +722,16 @@ def _gsm_coordinator_from_shift_sprs(run_date, shift, unit) -> str:
 	return ""
 
 
-def _gsm_shift_wise_route_options(doc, operator=None, supervisor=None, coordinator=None) -> dict:
-	"""Prefill Shift Wise Production Entry from the closed GSM session."""
+def _gsm_shift_wise_route_options(
+	doc,
+	operator=None,
+	supervisor=None,
+	coordinator=None,
+	*,
+	shift_doctype: str | None = None,
+) -> dict:
+	"""Prefill process Shift Report from the closed production-entry session."""
+	target_dt = _cstr(shift_doctype).strip() or _SHIFT_WISE_ENTRY_DOCTYPE
 	operator = _cstr(operator).strip() or _cstr(getattr(doc, "operator", "")).strip()
 	supervisor = _cstr(supervisor).strip() or _cstr(getattr(doc, "supervisor", "")).strip()
 	coordinator = (
@@ -686,12 +751,14 @@ def _gsm_shift_wise_route_options(doc, operator=None, supervisor=None, coordinat
 		operator,
 		("custom_operator1", "operator", "custom_shift_operator", "shift_operator"),
 		("custom_operator", "operator_name", "custom_operator_name", "custom_shift_operator_name"),
+		shift_doctype=target_dt,
 	)
 	_gsm_shift_wise_set_person_fields(
 		opts,
 		supervisor,
 		("custom_supervisor1", "supervisor", "custom_shift_supervisor", "shift_supervisor"),
 		("custom_supervisor", "supervisor_name", "custom_supervisor_name", "custom_shift_supervisor_name"),
+		shift_doctype=target_dt,
 	)
 	if coordinator:
 		_gsm_shift_wise_set_person_fields(
@@ -699,6 +766,7 @@ def _gsm_shift_wise_route_options(doc, operator=None, supervisor=None, coordinat
 			coordinator,
 			("coordinator", "custom_coordinator"),
 			("coordinator_name", "custom_coordinator_name"),
+			shift_doctype=target_dt,
 		)
 	return {k: v for k, v in opts.items() if v not in (None, "")}
 
@@ -971,9 +1039,74 @@ def open_gsm_shift_session(
 	}
 
 
+def _gsm_is_fabric_pe_board(board_slug=None, process_scope=None) -> bool:
+	"""True for default GSM Production Entry (not lamination/slitting/etc.)."""
+	slug = _cstr(board_slug).strip().lower().replace("_", "-")
+	scope = _cstr(process_scope).strip().lower()
+	if scope and scope not in ("", "gsm", "fabric", "only_100"):
+		return False
+	if not slug or slug in ("gsm-production-entry", "gsm", "fabric-gsm"):
+		return True
+	return False
+
+
+def _gsm_is_sheet_cutting_pe_board(board_slug=None, process_scope=None, payload=None, spr_name=None) -> bool:
+	"""True for Sheet Cutting Production Entry board / process / payload / SPR flag."""
+	slug = _cstr(board_slug).strip().lower().replace("_", "-")
+	scope = _cstr(process_scope).strip().lower()
+	if scope in ("sheet_cutting_only", "sheet_cutting", "sheet-cutting"):
+		return True
+	if slug in ("sheet-cutting-production-entry", "sheet-cutting", "sheet_cutting"):
+		return True
+	pl = payload if isinstance(payload, dict) else {}
+	# Embedded board hints from PE client (survive if top-level args are dropped).
+	pe_slug = _cstr(pl.get("pe_board_slug") or pl.get("board_slug") or "").strip().lower().replace("_", "-")
+	pe_scope = _cstr(pl.get("pe_process_scope") or pl.get("process_scope") or "").strip().lower()
+	if pe_scope in ("sheet_cutting_only", "sheet_cutting", "sheet-cutting"):
+		return True
+	if pe_slug in ("sheet-cutting-production-entry", "sheet-cutting", "sheet_cutting"):
+		return True
+	# Sheet-cutting row signals (Bora packing fields).
+	if _cstr(pl.get("custom_bora") or "").strip():
+		return True
+	if flt(pl.get("custom_weight_per_bora") or 0) > 0:
+		return True
+	if cint(pl.get("custom_pcs_per_bundle") or 0) > 0 and cint(pl.get("custom_bundle_per_bora") or 0) > 0:
+		return True
+	spr = _cstr(spr_name).strip()
+	if spr and frappe.db.exists("Shaft Production Run", spr):
+		try:
+			if cint(frappe.db.get_value("Shaft Production Run", spr, "custom_is_sheet_cutting") or 0):
+				return True
+		except Exception:
+			pass
+	return False
+
+
+def _gsm_mixing_excluded_unit(unit=None) -> bool:
+	"""Bag lines skip Mixing Sheet — keep in sync with spr_mixing_sheet EXCLUDED_MACHINES."""
+	u = _cstr(unit).strip()
+	return u in {
+		"TTT- L3 - OYANG C900 BAG MAKING LINE",
+		"TTT- L2 - OYANG C700 BAG MAKING LINE",
+		"TTT- L1 - OYANG C700 BAG MAKING LINE",
+		"VTP-L1 LEADER OYANG MACHINE",
+		"VTP-L2 LEADER ZX MACHINE",
+		"JVE-L3 B700 BAG MAKING MACHINE",
+		"JVE-L2 B700 BAG MAKING MACHINE",
+		"JVE-L1 B700 BAG MAKING MACHINE",
+	}
+
+
 @frappe.whitelist(methods=["GET", "POST"])
-def validate_gsm_shift_close(run_date=None, shift=None, unit=None, session_sprs=None):
-	"""Ensure shift can close — submitted SPRs, no draft rolls blocking."""
+def validate_gsm_shift_close(
+	run_date=None, shift=None, unit=None, session_sprs=None, board_slug=None, process_scope=None
+):
+	"""Ensure shift can close — submitted SPRs, no draft rolls blocking.
+
+	On GSM Production Entry (non-excluded units), Mixing Sheet must be Finish & Submit
+	(Shift Mixing Sheet status Completed) before Close Shift.
+	"""
 	if not _gsm_shift_session_table_exists():
 		return {"ok": True, "errors": []}
 	unit = _cstr(unit).strip()
@@ -1005,12 +1138,51 @@ def validate_gsm_shift_close(run_date=None, shift=None, unit=None, session_sprs=
 			if not _gsm_spr_has_submittable_rolls(spr_name):
 				continue
 			errors.append(_("SPR {0} has rolls but is not submitted.").format(spr_name))
+	# GSM PE only: require Mixing Sheet Finish & Submit before Close Shift
+	if (
+		_gsm_is_fabric_pe_board(board_slug=board_slug, process_scope=process_scope)
+		and unit
+		and not _gsm_mixing_excluded_unit(unit)
+		and frappe.db.exists("DocType", "Shift Mixing Sheet")
+	):
+		from production_entry.production_planning.mixing_sheet_api import (
+			_find_completed_mixing_sheet,
+			_find_mixing_sheet,
+		)
+
+		completed = _find_completed_mixing_sheet(run_date=run_date, shift=shift, custom_unit=unit)
+		if not completed:
+			in_progress = _find_mixing_sheet(
+				gsm_shift_session=name,
+				run_date=run_date,
+				shift=shift,
+				custom_unit=unit,
+			)
+			if in_progress:
+				errors.append(
+					_("Submit the Mixing Sheet (Finish & Submit) before closing the shift.")
+				)
+			else:
+				errors.append(
+					_(
+						"Open Mixing Sheet and click Finish & Submit before closing the shift."
+					)
+				)
 	return {"ok": not errors, "errors": errors}
 
 
 @frappe.whitelist(methods=["GET", "POST"])
-def close_gsm_shift_session(run_date=None, shift=None, unit=None, operator=None, supervisor=None, coordinator=None):
-	"""Close the open GSM shift session and return Shift Wise redirect payload."""
+def close_gsm_shift_session(
+	run_date=None,
+	shift=None,
+	unit=None,
+	operator=None,
+	supervisor=None,
+	coordinator=None,
+	process_scope=None,
+	board_slug=None,
+):
+	"""Close the open GSM shift session and return process Shift Report redirect payload."""
 	if not _gsm_shift_session_table_exists():
 		frappe.throw(_("GSM Shift Session DocType is not installed. Run bench migrate."))
 	unit = _cstr(unit).strip()
@@ -1053,18 +1225,24 @@ def close_gsm_shift_session(run_date=None, shift=None, unit=None, operator=None,
 	if zero_prod:
 		removed_sprs = _gsm_cleanup_empty_session_sprs(doc.run_date, doc.shift, doc.custom_unit)
 	next_shift = "Night Shift" if shift == "Day Shift" else "Day Shift"
+	shift_doctype = _resolve_shift_report_doctype(
+		process_scope=process_scope,
+		board_slug=board_slug,
+		unit=doc.custom_unit or unit,
+	)
 	return {
 		"session": _serialize_gsm_shift_session(doc),
 		"zero_production_close": zero_prod,
 		"removed_empty_sprs": removed_sprs,
 		"next_shift": next_shift,
 		"redirect": {
-			"doctype": _SHIFT_WISE_ENTRY_DOCTYPE,
+			"doctype": shift_doctype,
 			"route_options": _gsm_shift_wise_route_options(
 				doc,
 				operator=fallback_operator or doc.operator,
 				supervisor=fallback_supervisor or doc.supervisor,
 				coordinator=fallback_coordinator or getattr(doc, "coordinator", None),
+				shift_doctype=shift_doctype,
 			),
 		},
 	}
@@ -1180,8 +1358,55 @@ def _gsm_label_type_for_pp_spr(pp_id: str | None = None, spr_name: str | None = 
 	return _gsm_label_type_display(label)
 
 
+def _gsm_packing_for_pp_spr(pp_id: str | None = None, spr_name: str | None = None) -> str:
+	"""Resolve packing type for GSM — SPR first, then Production Plan.custom_packing."""
+	pp_id = _cstr(pp_id).strip()
+	spr_name = _cstr(spr_name).strip()
+	packing = ""
+	if spr_name and frappe.db.exists("Shaft Production Run", spr_name):
+		spr = frappe.get_doc("Shaft Production Run", spr_name)
+		for fn in ("custom_packing", "packing", "packing_type", "custom_packing_type"):
+			if frappe.get_meta("Shaft Production Run").has_field(fn):
+				packing = _cstr(spr.get(fn)).strip()
+				if packing:
+					break
+		if not packing:
+			pp_id = pp_id or _cstr(spr.get("production_plan")).strip()
+	if not packing and pp_id and frappe.db.exists("Production Plan", pp_id):
+		pp_meta = frappe.get_meta("Production Plan")
+		for fn in ("custom_packing", "packing", "packing_type", "custom_packing_type"):
+			if pp_meta.has_field(fn):
+				packing = _cstr(frappe.db.get_value("Production Plan", pp_id, fn) or "").strip()
+				if packing:
+					break
+	return packing
+
+
+def _gsm_pp_consumption_fields(pp_id: str | None = None) -> dict:
+	"""Production Plan Yes/No consumption flags for GSM session SPR header."""
+	pp_id = _cstr(pp_id).strip()
+	out = {
+		"custom_polybag_consumption": "",
+		"custom_insert_core_consumption": "",
+	}
+	if not pp_id or _gsm_is_standalone_spr_key(pp_id):
+		return out
+	if not frappe.db.exists("Production Plan", pp_id):
+		return out
+	pp_meta = frappe.get_meta("Production Plan")
+	for fn in ("custom_polybag_consumption", "custom_insert_core_consumption"):
+		if pp_meta.has_field(fn) or frappe.db.has_column("Production Plan", fn):
+			out[fn] = _cstr(frappe.db.get_value("Production Plan", pp_id, fn) or "").strip()
+	return out
+
+
 def _gsm_draft_sprs_for_session(run_date, shift, unit) -> list[dict]:
-	"""Draft SPR headers for an active GSM shift (run_date + shift + unit)."""
+	"""SPR headers for an active GSM shift (run_date + shift + unit).
+
+	Includes draft + submitted so posted rolls stay visible on resume.
+	When the same Production Plan has both, list the **draft first** and
+	include docstatus so the client binds Save Row to the draft.
+	"""
 	unit = _cstr(unit).strip()
 	shift = _normalize_gsm_shift_label(shift)
 	if not unit or not run_date or not shift:
@@ -1195,7 +1420,7 @@ def _gsm_draft_sprs_for_session(run_date, shift, unit) -> list[dict]:
 		"shift": shift,
 		"custom_unit": unit,
 	}
-	fields = ["name", "production_plan", "custom_order_code", "modified"]
+	fields = ["name", "production_plan", "custom_order_code", "modified", "docstatus"]
 	if frappe.db.has_column("Shaft Production Run", "custom_party_code"):
 		fields.append("custom_party_code")
 	if frappe.db.has_column("Shaft Production Run", "custom_label"):
@@ -1206,7 +1431,8 @@ def _gsm_draft_sprs_for_session(run_date, shift, unit) -> list[dict]:
 		"Shaft Production Run",
 		filters=filters,
 		fields=fields,
-		order_by="modified desc",
+		# Draft (0) before submitted (1), then newest — client map keeps first draft.
+		order_by="docstatus asc, modified desc",
 		limit=50,
 	)
 	out = []
@@ -1219,31 +1445,52 @@ def _gsm_draft_sprs_for_session(run_date, shift, unit) -> list[dict]:
 			# Standalone Trail Order SPR — key GSM session/job-board by the SPR name.
 			pp_id = row.name
 			is_trial = 1
+		ds = cint(row.get("docstatus"))
 		order_code = _cstr(row.get("custom_order_code") or row.get("custom_party_code") or "")
 		if not order_code and not is_trial:
 			order_code = _gsm_order_code_for_pp(pp_id)
+		packing = _gsm_packing_for_pp_spr(pp_id, row.name)
+		consumption = _gsm_pp_consumption_fields(pp_id if not is_trial else None)
 		out.append(
 			{
 				"pp_id": pp_id,
 				"spr_name": row.name,
 				"order_code": order_code,
 				"is_trial": is_trial,
+				"docstatus": ds,
+				"submitted": 1 if ds == 1 else 0,
 				"label_type": _gsm_label_type_for_pp_spr(pp_id, row.name)
 				or _gsm_label_type_display(row.get("custom_label") or ""),
+				"packing": packing,
+				"custom_packing": packing,
+				"custom_polybag_consumption": consumption.get("custom_polybag_consumption") or "",
+				"custom_insert_core_consumption": consumption.get("custom_insert_core_consumption") or "",
 			}
 		)
-	return out
+	# Stable write-target: drafts first so clients that map by pp_id keep the draft.
+	drafts = [r for r in out if cint(r.get("docstatus")) == 0]
+	submitted = [r for r in out if cint(r.get("docstatus")) != 0]
+	return drafts + submitted
 
 
 def _gsm_attach_locked_job_draft_sprs(session_doc, run_date, shift, unit, session_sprs: list) -> list:
-	"""Recover draft SPRs for locked jobs when header unit/date/shift was missing."""
+	"""Recover draft SPRs for locked jobs when header unit/date/shift was missing.
+
+	Also upgrades a PP that only has a submitted session SPR when a draft already
+	exists (e.g. New SPR from Production Table).
+	"""
 	out = list(session_sprs or [])
 	known_spr = {_cstr(s.get("spr_name")) for s in out}
-	known_pp = {_cstr(s.get("pp_id")) for s in out if _cstr(s.get("pp_id"))}
+	# PPs that already have a draft in the session list — skip those.
+	known_pp_with_draft = {
+		_cstr(s.get("pp_id"))
+		for s in out
+		if _cstr(s.get("pp_id")) and cint(s.get("docstatus")) == 0
+	}
 	prefix = _cstr(getattr(session_doc, "batch_series_prefix", "") or "")
 	for locked in _gsm_locked_jobs_from_session(session_doc):
 		pp_id = _cstr(locked.get("pp_id")).strip()
-		if not pp_id or pp_id in known_pp:
+		if not pp_id or pp_id in known_pp_with_draft:
 			continue
 		spr_name = _find_draft_spr_for_pp(
 			pp_id, unit=unit, run_date=run_date, shift=shift, series_prefix=prefix
@@ -1257,17 +1504,27 @@ def _gsm_attach_locked_job_draft_sprs(session_doc, run_date, shift, unit, sessio
 			continue
 		if _apply_gsm_session_header_to_spr(spr, run_date, shift, unit):
 			spr.save(ignore_permissions=True)
-		out.append(
+		packing = _gsm_packing_for_pp_spr(pp_id, spr_name)
+		is_trial = 1 if _gsm_is_standalone_spr_key(pp_id) else 0
+		consumption = _gsm_pp_consumption_fields(pp_id if not is_trial else None)
+		out.insert(
+			0,
 			{
 				"pp_id": pp_id,
 				"spr_name": spr_name,
 				"order_code": _cstr(spr.get("custom_order_code") or _gsm_order_code_for_pp(pp_id)),
-				"is_trial": 1 if _gsm_is_standalone_spr_key(pp_id) else 0,
+				"is_trial": is_trial,
+				"docstatus": 0,
+				"submitted": 0,
 				"label_type": _gsm_label_type_for_pp_spr(pp_id, spr_name),
-			}
+				"packing": packing,
+				"custom_packing": packing,
+				"custom_polybag_consumption": consumption.get("custom_polybag_consumption") or "",
+				"custom_insert_core_consumption": consumption.get("custom_insert_core_consumption") or "",
+			},
 		)
 		known_spr.add(spr_name)
-		known_pp.add(pp_id)
+		known_pp_with_draft.add(pp_id)
 	if prefix:
 		item_parents = frappe.db.sql(
 			"""
@@ -1286,20 +1543,32 @@ def _gsm_attach_locked_job_draft_sprs(session_doc, run_date, shift, unit, sessio
 			spr = frappe.get_doc("Shaft Production Run", spr_name)
 			if cint(spr.docstatus) != 0 or spr_doc_is_mix_roll(spr):
 				continue
+			spr_unit = _cstr(spr.get("custom_unit")).strip()
+			if spr_unit and unit and not _gsm_units_match(spr_unit, unit):
+				continue
 			pp_id = _cstr(spr.get("production_plan")).strip() or spr_name
 			if _apply_gsm_session_header_to_spr(spr, run_date, shift, unit):
 				spr.save(ignore_permissions=True)
+			packing = _gsm_packing_for_pp_spr(pp_id, spr_name)
+			is_trial = 1 if _gsm_is_standalone_spr_key(pp_id) else 0
+			consumption = _gsm_pp_consumption_fields(pp_id if not is_trial else None)
 			out.append(
 				{
 					"pp_id": pp_id,
 					"spr_name": spr_name,
 					"order_code": _cstr(spr.get("custom_order_code") or _gsm_order_code_for_pp(pp_id)),
-					"is_trial": 1 if _gsm_is_standalone_spr_key(pp_id) else 0,
+					"is_trial": is_trial,
+					"docstatus": 0,
+					"submitted": 0,
 					"label_type": _gsm_label_type_for_pp_spr(pp_id, spr_name),
+					"packing": packing,
+					"custom_packing": packing,
+					"custom_polybag_consumption": consumption.get("custom_polybag_consumption") or "",
+					"custom_insert_core_consumption": consumption.get("custom_insert_core_consumption") or "",
 				}
 			)
 			known_spr.add(spr_name)
-			known_pp.add(pp_id)
+			known_pp_with_draft.add(pp_id)
 	return out
 
 
@@ -1336,7 +1605,7 @@ def _gsm_mix_sprs_for_session(run_date, shift, unit) -> list[dict]:
 				"order_code": _cstr(row.get("custom_order_code") or ""),
 				"custom_unit": row_unit or unit,
 				"is_mix_roll": 1,
-				"label_type": "Mix Roll",
+				"label_type": _gsm_label_type_display("Default") or "Default",
 			}
 		)
 	return out
@@ -1511,14 +1780,30 @@ def get_gsm_active_shift_resume(run_date=None, shift=None, unit=None):
 			continue
 		spr = frappe.get_doc("Shaft Production Run", spr_name)
 		is_mix_roll = spr_doc_is_mix_roll(spr) or cint(spr_row.get("is_mix_roll"))
+		spr_ds = cint(spr.docstatus)
 		for line in _gsm_serialize_spr_roll_lines_for_grid(spr):
+			_gsm_attach_saved_core_type(line)
 			line["is_mix_roll_row"] = 1 if is_mix_roll else 0
+			# Stamp parent SPR status so client never re-submits / re-imports these rows.
+			line["spr_docstatus"] = spr_ds
+			line["spr_submitted"] = 1 if spr_ds == 1 else 0
+			if spr_ds == 1:
+				line["row_locked"] = 1
+				line["row_readonly"] = 1
 			if is_mix_roll:
 				line["planned_qty"] = 0
 				line["custom_unit"] = _cstr(spr.get("custom_unit") or "")
 				if not _cstr(line.get("party_code")).strip():
 					line["party_code"] = _cstr(spr.get("custom_order_code") or "")
 			batch_suffix = _gsm_roll_suffix_from_batch_no(_cstr(line.get("batch_no")))
+			# Bundle summary batches are -BN — use highest packed child /N (27–29 → 29).
+			if cint(line.get("is_bundle_row") or 0) and batch_suffix <= 0:
+				for bn in line.get("child_roll_batches") or []:
+					batch_suffix = max(batch_suffix, _gsm_roll_suffix_from_batch_no(_cstr(bn)))
+				rn = _cstr(line.get("roll_numbers") or "")
+				for part in rn.replace("-", " ").replace(",", " ").split():
+					if part.isdigit():
+						batch_suffix = max(batch_suffix, cint(part))
 			child_idx = cint(line.get("child_idx") or 0)
 			staged.append((batch_suffix, child_idx, spr_name, pp_id, line, False))
 			jid = _cstr(line.get("job_id") or "")
@@ -1529,6 +1814,11 @@ def get_gsm_active_shift_resume(run_date=None, shift=None, unit=None):
 		seen_waste_batches = set()
 		for waste in spr.get("custom_roll_waste") or []:
 			line = _gsm_serialize_roll_waste_for_grid(spr, waste, pp_id)
+			line["spr_docstatus"] = spr_ds
+			line["spr_submitted"] = 1 if spr_ds == 1 else 0
+			if spr_ds == 1:
+				line["row_locked"] = 1
+				line["row_readonly"] = 1
 			bn = _cstr(line.get("batch_no") or "").strip()
 			if bn and bn in seen_waste_batches:
 				continue
@@ -1614,6 +1904,94 @@ def get_gsm_session_full_state(unit=None):
 	resume["shift"] = shift
 	resume["job_board"] = job_board
 	return resume
+
+
+@frappe.whitelist(methods=["GET", "POST"])
+def get_gsm_live_entry_by_unit(unit=None):
+	"""Map each unit's Open GSM shift → live order (yellow) vs other session orders (green).
+
+	Yellow = only the live entry currently being worked (latest-modified draft SPR among
+	locked session jobs). Other locked session orders are treated as session-completed
+	for Production Table colouring. Units with no open session return empty sets.
+	"""
+	out = {}
+	if not _gsm_shift_session_table_exists():
+		return {"by_unit": out}
+
+	filters = {"status": "Open"}
+	unit = _cstr(unit).strip()
+	if unit:
+		filters["custom_unit"] = unit
+
+	sessions = frappe.get_all(
+		_GSM_SHIFT_SESSION_DOCTYPE,
+		filters=filters,
+		fields=["name", "run_date", "shift", "custom_unit", "modified"],
+		limit_page_length=50,
+	) or []
+
+	for sess in sessions:
+		u = _cstr(sess.get("custom_unit")).strip()
+		if not u:
+			continue
+		try:
+			session_doc = frappe.get_doc(_GSM_SHIFT_SESSION_DOCTYPE, sess.name)
+		except Exception:
+			continue
+		locked = _gsm_locked_jobs_from_session(session_doc)
+		if not locked:
+			out[u] = {
+				"live_order_codes": [],
+				"live_pp_ids": [],
+				"session_order_codes": [],
+				"session_pp_ids": [],
+			}
+			continue
+
+		pp_ids = list({_cstr(j.get("pp_id")).strip() for j in locked if _cstr(j.get("pp_id")).strip()})
+		session_order_codes = []
+		pp_to_code = {}
+		for pp_id in pp_ids:
+			code = _cstr(_gsm_order_code_for_pp(pp_id)).strip()
+			pp_to_code[pp_id] = code
+			if code and code not in session_order_codes:
+				session_order_codes.append(code)
+
+		run_date = sess.get("run_date")
+		shift = _normalize_gsm_shift_label(sess.get("shift"))
+		draft_sprs = _gsm_draft_sprs_for_session(run_date, shift, u) or []
+		# Prefer the draft SPR (for a locked PP) with latest modified → that order is "live".
+		live_pp = ""
+		live_code = ""
+		best_mod = None
+		for spr_row in draft_sprs:
+			pp_id = _cstr(spr_row.get("pp_id")).strip()
+			if not pp_id or pp_id not in pp_to_code:
+				continue
+			spr_name = _cstr(spr_row.get("spr_name")).strip()
+			mod = None
+			if spr_name and frappe.db.exists("Shaft Production Run", spr_name):
+				mod = frappe.db.get_value("Shaft Production Run", spr_name, "modified")
+			if mod is None:
+				mod = sess.get("modified")
+			if best_mod is None or (mod and mod > best_mod):
+				best_mod = mod
+				live_pp = pp_id
+				live_code = pp_to_code.get(pp_id) or _cstr(spr_row.get("order_code")).strip()
+
+		# Fallback: last locked job's PP if no draft SPR yet
+		if not live_pp and locked:
+			live_pp = _cstr(locked[-1].get("pp_id")).strip()
+			live_code = pp_to_code.get(live_pp) or ""
+
+		out[u] = {
+			"live_order_codes": [live_code] if live_code else [],
+			"live_pp_ids": [live_pp] if live_pp else [],
+			"session_order_codes": session_order_codes,
+			"session_pp_ids": pp_ids,
+		}
+
+	return {"by_unit": out}
 
 
 @frappe.whitelist(methods=["GET", "POST"])
@@ -2058,20 +2436,23 @@ def ensure_draft_spr_for_pp(pp_id, planning_sheet_item_names, unit=None, run_dat
 	if not planning_sheet_item_names:
 		frappe.throw(_("Planning Table row name(s) required"))
 
-	if not cint(force_new):
-		prefix = ""
-		if unit and run_date and shift:
-			session = _gsm_open_shift_session_doc(run_date, shift, unit)
-			prefix = _cstr(getattr(session, "batch_series_prefix", "") if session else "")
-		existing = _find_draft_spr_for_pp(
-			pp_id, unit=unit, run_date=run_date, shift=shift, series_prefix=prefix
-		)
-		if existing:
-			if unit or run_date or shift:
-				spr = frappe.get_doc("Shaft Production Run", existing)
-				if _apply_gsm_session_header_to_spr(spr, run_date, shift, unit):
-					spr.save(ignore_permissions=True)
-			return {"status": "ok", "spr_name": existing, "reused": 1}
+	# Always reuse an existing draft for this session — even when force_new.
+	# force_new only means "do not keep writing to a submitted SPR"; if the
+	# operator already created a draft from Production Table / Create New SPR,
+	# bind to that instead of minting another empty SPR.
+	prefix = ""
+	if unit and run_date and shift:
+		session = _gsm_open_shift_session_doc(run_date, shift, unit)
+		prefix = _cstr(getattr(session, "batch_series_prefix", "") if session else "")
+	existing = _find_draft_spr_for_pp(
+		pp_id, unit=unit, run_date=run_date, shift=shift, series_prefix=prefix
+	)
+	if existing:
+		if unit or run_date or shift:
+			spr = frappe.get_doc("Shaft Production Run", existing)
+			if _apply_gsm_session_header_to_spr(spr, run_date, shift, unit):
+				spr.save(ignore_permissions=True)
+		return {"status": "ok", "spr_name": existing, "reused": 1}
 
 	result = create_item_spr(pp_id, planning_sheet_item_names)
 	if isinstance(result, dict):
@@ -2101,6 +2482,79 @@ def ensure_draft_spr_for_pp(pp_id, planning_sheet_item_names, unit=None, run_dat
 	if result:
 		return {"status": "ok", "spr_name": _cstr(result), "reused": 0}
 	return {"status": "error", "message": _("Could not create SPR")}
+
+
+@frappe.whitelist(methods=["GET", "POST"])
+def ensure_spr_for_manual_job(
+	pp_id=None,
+	planning_sheet_item_names=None,
+	unit=None,
+	run_date=None,
+	shift=None,
+):
+	"""Return a draft SPR for Manual Job.
+
+	If this shift already has a draft → reuse it.
+	If the order only has a submitted SPR → create a NEW draft SPR for further
+	Manual Job entry (never reopen the submitted document).
+	"""
+	pp_id = _cstr(pp_id).strip()
+	if not pp_id:
+		frappe.throw(_("Production Plan is required"))
+
+	prefix = ""
+	if unit and run_date and shift:
+		session = _gsm_open_shift_session_doc(run_date, shift, unit)
+		prefix = _cstr(getattr(session, "batch_series_prefix", "") if session else "")
+	existing = _find_draft_spr_for_pp(
+		pp_id, unit=unit, run_date=run_date, shift=shift, series_prefix=prefix
+	)
+	if existing:
+		return {"status": "ok", "spr_name": existing, "created": 0, "reused": 1}
+
+	names = planning_sheet_item_names
+	if isinstance(names, str):
+		try:
+			names = json.loads(names)
+		except Exception:
+			names = [x.strip() for x in names.split(",") if x.strip()]
+	names = [_cstr(x) for x in (names or []) if _cstr(x)]
+	if not names:
+		# Fall back to Planning Table rows linked to this PP / party.
+		names = frappe.get_all(
+			"Planning Table",
+			filters={"order_sheet": pp_id},
+			pluck="name",
+			limit_page_length=50,
+		) or []
+		if not names and frappe.db.has_column("Planning Table", "custom_order_sheet"):
+			names = frappe.get_all(
+				"Planning Table",
+				filters={"custom_order_sheet": pp_id},
+				pluck="name",
+				limit_page_length=50,
+			) or []
+	if not names:
+		frappe.throw(
+			_("No Planning Table rows found for this order — cannot create SPR for Manual Job.")
+		)
+
+	result = ensure_draft_spr_for_pp(
+		pp_id,
+		names,
+		unit=unit,
+		run_date=run_date,
+		shift=shift,
+		force_new=1,
+	)
+	if not isinstance(result, dict) or result.get("status") != "ok" or not result.get("spr_name"):
+		frappe.throw(_cstr((result or {}).get("message")) or _("Could not create SPR for Manual Job."))
+	return {
+		"status": "ok",
+		"spr_name": result.get("spr_name"),
+		"created": 0 if cint(result.get("reused")) else 1,
+		"reused": cint(result.get("reused") or 0),
+	}
 
 
 def _spr_doc_fields(*names):
@@ -2601,6 +3055,61 @@ def get_gsm_roll_row_extras(
 	}
 
 
+def _gsm_core_type_rows(core_name: str) -> list:
+	"""Child variants on a Core Size document: dia, type, item, and base weight."""
+	name = _cstr(core_name).strip()
+	if not name or not frappe.db.exists("DocType", "Core Size Type"):
+		return []
+	if not frappe.db.table_exists("Core Size") or not frappe.db.exists("Core Size", name):
+		return []
+	if not frappe.get_meta("Core Size").has_field("custom_core_types"):
+		return []
+	try:
+		doc = frappe.get_doc("Core Size", name)
+	except Exception:
+		return []
+	out = []
+	for row in doc.get("custom_core_types") or []:
+		dia = _cstr(getattr(row, "dia", "") or "").strip()
+		kind = _cstr(getattr(row, "core_type", "") or "").strip()
+		if not dia or not kind:
+			continue
+		out.append(
+			{
+				"value": f"{dia}|{kind}",
+				"label": f"{dia} - {kind.upper()}",
+				"dia": dia,
+				"core_type": kind,
+				"item_code": _cstr(getattr(row, "item_code", "") or "").strip(),
+				"item_name": _cstr(getattr(row, "item_name", "") or "").strip(),
+				"base_weight_kgs": flt(getattr(row, "base_weight", 0) or 0),
+			}
+		)
+	return out
+
+
+def _gsm_match_core_type_row(core_name: str, core_type: str) -> dict:
+	key = _cstr(core_type).strip()
+	if not key:
+		return {}
+	for row in _gsm_core_type_rows(core_name):
+		if key in (_cstr(row.get("value")), _cstr(row.get("label"))):
+			return row
+	return {}
+
+
+def _gsm_apply_core_type_weight(info: dict, core_type: str = "") -> dict:
+	if not isinstance(info, dict):
+		return info
+	picked = _gsm_match_core_type_row(info.get("core_size") or info.get("value"), core_type)
+	if picked and flt(picked.get("base_weight_kgs")) > 0:
+		info = dict(info)
+		info["base_weight_kgs"] = flt(picked.get("base_weight_kgs"))
+		info["core_item_code"] = picked.get("item_code") or ""
+		info["core_type"] = picked.get("value") or ""
+	return info
+
+
 @frappe.whitelist(methods=["GET", "POST"])
 def get_gsm_core_width_options():
 	"""Core Size options for GSM grid (falls back to paper-core Items when Core Size absent)."""
@@ -2611,6 +3120,9 @@ def get_gsm_core_width_options():
 			fn = fields.get(key)
 			if fn and fn not in select_fields:
 				select_fields.append(fn)
+		has_insert = frappe.get_meta("Core Size").has_field("is_insert_core")
+		if has_insert and "is_insert_core" not in select_fields:
+			select_fields.append("is_insert_core")
 		rows = frappe.get_all("Core Size", fields=select_fields, order_by="name", limit=200)
 		out = []
 		seen = set()
@@ -2632,6 +3144,8 @@ def get_gsm_core_width_options():
 					"width_mm": mm,
 					"core_inch": inch,
 					"base_weight_kgs": flt(row.get(fields.get("base_weight") or "base_weight_kgs") or 0),
+					"is_insert_core": cint(row.get("is_insert_core") or 0) if has_insert else 0,
+					"types": _gsm_core_type_rows(name),
 				}
 			)
 			seen.add(name)
@@ -2656,12 +3170,12 @@ def get_gsm_core_width_options():
 	for row in rows or []:
 		mm = _extract_core_width_mm_from_item(row.get("item_name") or "", row.get("name") or "")
 		label = _cstr(row.get("item_name") or row.get("name"))
-		out.append({"item_code": row.get("name"), "label": label, "width_mm": mm})
+		out.append({"item_code": row.get("name"), "label": label, "width_mm": mm, "types": []})
 		seen_mm.add(int(mm))
 	# Standard fallbacks when Item master has no paper-core rows
 	for mm in (1500, 1600, 1700, 1800, 1900):
 		if mm not in seen_mm:
-			out.append({"item_code": "", "label": f"{mm} mm", "width_mm": mm})
+			out.append({"item_code": "", "label": f"{mm} mm", "width_mm": mm, "types": []})
 			seen_mm.add(mm)
 	out.sort(key=lambda x: (flt(x.get("width_mm")), x.get("label") or ""))
 	return out
@@ -2693,7 +3207,7 @@ def _gsm_resolve_core_link_for_fabric_width(width_inch: float, raw_value: str = 
 	return raw
 
 
-def _gsm_core_info_from_link(core_link: str, width_inch: float = 0) -> dict:
+def _gsm_core_info_from_link(core_link: str, width_inch: float = 0, core_type: str = "") -> dict:
 	"""Resolve Core Size master row from link name / item code / GSM option value."""
 	core_link = _cstr(core_link).strip()
 	if core_link:
@@ -2703,34 +3217,102 @@ def _gsm_core_info_from_link(core_link: str, width_inch: float = 0) -> dict:
 				_cstr(row.get("value")),
 				_cstr(row.get("item_code")),
 			):
-				return {
+				return _gsm_apply_core_type_weight(
+					{
 					"core_size": row.get("core_size") or row.get("value"),
 					"core_inch": flt(row.get("core_inch")),
 					"base_weight_kgs": flt(row.get("base_weight_kgs")),
-				}
+					},
+					core_type,
+				)
 		if frappe.db.table_exists("Core Size") and frappe.db.exists("Core Size", core_link):
 			row = frappe.get_doc("Core Size", core_link)
 			fields = _core_size_meta_fieldnames()
 			inch_field = fields.get("inch")
 			inch = flt(row.get(inch_field)) if inch_field else _parse_core_inch_from_name(core_link)
 			bw_field = fields.get("base_weight") or "base_weight_kgs"
-			return {
+			return _gsm_apply_core_type_weight(
+				{
 				"core_size": core_link,
 				"core_inch": inch,
 				"base_weight_kgs": flt(row.get(bw_field) or 0),
-			}
+				},
+				core_type,
+			)
 	if flt(width_inch) > 0:
-		return _resolve_core_size_for_fabric_width(flt(width_inch))
-	return {"core_size": core_link, "core_inch": 0.0, "base_weight_kgs": 0.0}
+		return _gsm_apply_core_type_weight(_resolve_core_size_for_fabric_width(flt(width_inch)), core_type)
+	return _gsm_apply_core_type_weight(
+		{"core_size": core_link, "core_inch": 0.0, "base_weight_kgs": 0.0}, core_type
+	)
 
 
-def _gsm_calc_roll_net_weight_kg(gross_kg, width_inch, core_link, polybag_kgs=0) -> float:
-	"""Desk SPR parity: deduct (width/core_inch)*base_weight and polybag from gross."""
+def _gsm_parse_insert_core_dims(label: str, core_inch: float = 0.0, width_mm: float = 0.0) -> tuple[float, float]:
+	"""Parse insert-core size from Core Size name like 3.86\" - 98 MM."""
+	import re
+
+	inch = flt(core_inch)
+	mm = flt(width_mm)
+	text = _cstr(label)
+	if inch <= 0:
+		m = re.search(r'(\d+(?:\.\d+)?)\s*["”]', text)
+		if m:
+			inch = flt(m.group(1))
+	if mm <= 0:
+		m = re.search(r"(\d+(?:\.\d+)?)\s*MM\b", text, flags=re.I)
+		if m:
+			mm = flt(m.group(1))
+	return inch, mm
+
+
+def _gsm_calc_insert_core_weight_kg(
+	insert_core_link: str = "",
+	base_weight_kgs: float = 0.0,
+	enabled: int | bool = 0,
+) -> float:
+	"""Insert Core kg: (inch/63)*base*2 or (mm/1600)*base*2."""
+	if not cint(enabled):
+		return 0.0
+	base = flt(base_weight_kgs)
+	link = _cstr(insert_core_link).strip()
+	if base <= 0 or not link:
+		return 0.0
+	# Parse inch/mm from the Core Size name (e.g. 3.86" - 98 MM). Do not use fabric
+	# width→mm presets — those map 3.86" to 1500mm and break the insert formula.
+	label = link
+	if frappe.db.exists("DocType", "Core Size") and frappe.db.exists("Core Size", link):
+		label = _cstr(frappe.db.get_value("Core Size", link, "name") or link)
+	inch, mm = _gsm_parse_insert_core_dims(label, 0.0, 0.0)
+	if inch <= 0 and mm <= 0:
+		# last resort: first number in name as inches when < 50
+		parsed = _parse_core_inch_from_name(label)
+		if 0 < parsed < 50:
+			inch = parsed
+	raw = 0.0
+	if inch > 0:
+		raw = (inch / 63.0) * base
+	elif mm > 0:
+		raw = (mm / 1600.0) * base
+	if raw <= 0:
+		return 0.0
+	return flt(raw * 2.0, 6)
+
+
+def _gsm_calc_roll_net_weight_kg(
+	gross_kg,
+	width_inch,
+	core_link,
+	polybag_kgs=0,
+	core_type: str = "",
+	insert_core=0,
+	insert_core_link: str = "",
+	insert_core_base_weight_kgs: float = 0.0,
+) -> float:
+	"""Desk SPR parity: deduct main core, polybag, and insert-core from gross."""
 	gw = flt(gross_kg)
 	wi = flt(width_inch)
 	if gw <= 0 or wi <= 0:
 		return 0.0
-	info = _gsm_core_info_from_link(core_link, wi)
+	info = _gsm_core_info_from_link(core_link, wi, core_type)
 	core_inch = flt(info.get("core_inch"))
 	base_bw = flt(info.get("base_weight_kgs"))
 	if core_inch > 0 and base_bw > 0:
@@ -2738,7 +3320,12 @@ def _gsm_calc_roll_net_weight_kg(gross_kg, width_inch, core_link, polybag_kgs=0)
 	else:
 		core_weight = 0.0
 	poly = flt(polybag_kgs)
-	net = gw - core_weight - poly
+	insert_wt = _gsm_calc_insert_core_weight_kg(
+		insert_core_link=insert_core_link,
+		base_weight_kgs=insert_core_base_weight_kgs,
+		enabled=insert_core,
+	)
+	net = gw - core_weight - poly - insert_wt
 	if net <= 0:
 		net = gw - poly if gw > poly else gw
 	return flt(net, 2)
@@ -3272,9 +3859,14 @@ def _apply_gsm_session_header_to_spr(
 ):
 	"""Set GSM session header fields on draft SPR without touching desk SPR flows."""
 	changed = False
-	if unit and _cstr(spr.get("custom_unit")) != _cstr(unit):
-		spr.custom_unit = unit
-		changed = True
+	if unit:
+		current_unit = _cstr(spr.get("custom_unit")).strip()
+		# A roll entered on Unit 3 must not be retagged onto Unit 1's SPR.
+		if current_unit and not _gsm_units_match(current_unit, unit):
+			return False
+		if current_unit != _cstr(unit):
+			spr.custom_unit = unit
+			changed = True
 	if unit and _gsm_is_lamination_unit(unit) and frappe.db.has_column("Shaft Production Run", "custom_is_lamination"):
 		if not cint(spr.get("custom_is_lamination") or 0):
 			spr.custom_is_lamination = 1
@@ -3512,11 +4104,11 @@ def _gsm_sprs_for_pp_job_counts(
 	cur_shift = _normalize_gsm_shift_label(shift) if shift else ""
 	if run_d and cur_shift:
 		session_rows = [
-			r
-			for r in rows
-			if r.get("run_date")
-			and getdate(r.get("run_date")) == run_d
-			and _normalize_gsm_shift_label(r.get("shift")) == cur_shift
+			row
+			for row in rows
+			if row.get("run_date")
+			and getdate(row.get("run_date")) == run_d
+			and _normalize_gsm_shift_label(row.get("shift")) == cur_shift
 		]
 		if session_rows:
 			return session_rows
@@ -3701,7 +4293,12 @@ def _gsm_build_job_board_entry(
 		"gsm": cint(shaft_row.get("gsm") or 0),
 		"combination": comb,
 		"combination_label": _gsm_combination_label(comb),
-		"meter_roll": flt(shaft_row.get("meter_roll") or 0),
+		"meter_roll": flt(
+			shaft_row.get("meter_roll")
+			or shaft_row.get("meter_roll_mtrs")
+			or shaft_row.get("custom_meter_roll_mtrs")
+			or 0
+		),
 		"net_weight": flt(shaft_row.get("net_weight") or 0),
 		"quality": _cstr(qc.get("quality") or ""),
 		"color": _cstr(qc.get("color") or ""),
@@ -4104,6 +4701,9 @@ def create_gsm_sprs_for_session(
 		if not isinstance(entry, dict):
 			continue
 		pp_id = _cstr(entry.get("pp_id") or entry.get("ppId")).strip()
+		# Trail Order / standalone SPR keys are already SPRs — never treat as Production Plan
+		if pp_id and _gsm_is_standalone_spr_key(pp_id):
+			continue
 		line_id = _cstr(
 			entry.get("lineId")
 			or entry.get("planning_table_row")
@@ -4126,6 +4726,23 @@ def create_gsm_sprs_for_session(
 			pp_groups[pp_id].append(line_id)
 
 	if not pp_groups:
+		# Selection may be Trail-only (standalone SPR keys skipped above)
+		trial_only = []
+		for entry in entries:
+			if not isinstance(entry, dict):
+				continue
+			pp_id = _cstr(entry.get("pp_id") or entry.get("ppId")).strip()
+			if pp_id and _gsm_is_standalone_spr_key(pp_id):
+				trial_only.append({
+					"pp_id": pp_id,
+					"spr_name": pp_id,
+					"status": "ok",
+					"reused": 1,
+					"order_code": _gsm_order_code_for_pp(pp_id),
+					"is_trial": 1,
+				})
+		if trial_only:
+			return {"sprs": trial_only}
 		frappe.throw(_("No valid Production Plan rows in selection"))
 
 	# Fill missing Planning Table names from the PP (lamination 104/107 FG rows)
@@ -4174,6 +4791,12 @@ def create_gsm_sprs_for_session(
 		if _apply_gsm_session_header_to_spr(spr, run_date, shift, unit, operator, supervisor, coordinator):
 			spr.save(ignore_permissions=True)
 		label_type = _gsm_label_type_for_pp_spr(pp_id, spr_name)
+		packing = _gsm_packing_for_pp_spr(pp_id, spr_name)
+		consumption = _gsm_pp_consumption_fields(pp_id)
+		# Stamp packing onto SPR when the field exists (desk polybag automation uses it).
+		if packing and frappe.get_meta("Shaft Production Run").has_field("custom_packing"):
+			if _cstr(spr.get("custom_packing")).strip() != packing:
+				spr.db_set("custom_packing", packing, update_modified=False)
 		sprs_out.append(
 			{
 				"pp_id": pp_id,
@@ -4181,6 +4804,10 @@ def create_gsm_sprs_for_session(
 				"spr_name": spr_name,
 				"order_code": _cstr(spr.get("custom_order_code") or _gsm_order_code_for_pp(pp_id)),
 				"label_type": label_type,
+				"packing": packing,
+				"custom_packing": packing,
+				"custom_polybag_consumption": consumption.get("custom_polybag_consumption") or "",
+				"custom_insert_core_consumption": consumption.get("custom_insert_core_consumption") or "",
 				"reused": cint(result.get("reused") or 0),
 				"shaft_job_count": len(_spr_job_rows(spr)),
 			}
@@ -4198,18 +4825,10 @@ def _gsm_is_lamination_unit(unit) -> bool:
 def _gsm_rm_input_kind(item_code: str, process_code: str = "") -> str:
 	"""Classify BOM RM as fabric (100*) vs bopp/other for lamination input UI."""
 	from production_entry.production_planning.doctype.shaft_production_run.shaft_production_run import (
-		spr_fg_item_process_code,
+		_spr_rm_input_kind,
 	)
 
-	ic = _cstr(item_code)
-	pc = _cstr(process_code) or spr_fg_item_process_code(ic)
-	icu = ic.upper()
-	if pc.startswith("100") or icu.startswith("100") or " FABRIC" in icu:
-		return "fabric"
-	if "BOPP" in icu or pc in ("101", "105", "106", "108", "109") or pc.startswith("10") and not pc.startswith("100"):
-		return "bopp"
-	# Non-100 batch RM on 107 plans → treat as BOPP/film input
-	return "bopp" if pc and not pc.startswith("100") else "fabric"
+	return _spr_rm_input_kind(item_code, process_code)
 
 
 @frappe.whitelist(methods=["GET", "POST"])
@@ -4284,16 +4903,37 @@ def get_gsm_lamination_order_board(run_date=None, unit=None, lamination_process=
 				widths = _parse_combination_widths_inches(comb) if comb else []
 				if widths:
 					width_inch = flt(widths[0])
-			fabric_gsm = cint(r.get("fabric_gsm") or r.get("gsm") or 0)
+			fabric_gsm = cint(r.get("fabric_gsm") or r.get("custom_fabric_gsm") or 0)
 			lam_gsm = cint(r.get("lam_gsm") or r.get("lamination_gsm") or r.get("custom_lam_gsm") or 0)
 			bopp_gsm = cint(r.get("bopp_gsm") or r.get("custom_bopp_gsm") or 0)
-			# Sticker / entry GSM: prefer fabric, then lam, then PT.gsm if Planning Table known
-			gsm = fabric_gsm or lam_gsm or cint(r.get("total_gsm") or 0)
-			if gsm <= 0 and psi_name and frappe.db.exists("Planning Table", psi_name):
+			# Card / sticker GSM is the finished total (PP GSM), not the fabric component.
+			# 70 fabric + 15 BOPP + 15 lam = 100.
+			row_gsm = cint(r.get("gsm") or r.get("total_gsm") or 0)
+			if fabric_gsm <= 0 and row_gsm > 0 and lam_gsm > 0:
+				rem = row_gsm - lam_gsm - max(0, bopp_gsm)
+				if rem > 0:
+					fabric_gsm = rem
+			parts = fabric_gsm + bopp_gsm + lam_gsm
+			if row_gsm > 0 and row_gsm != fabric_gsm:
+				gsm = row_gsm
+			elif parts > 0:
+				gsm = parts
+			else:
+				gsm = row_gsm or fabric_gsm or lam_gsm
+			design_code = _cstr(r.get("design_code") or r.get("custom_design_code") or "").strip()
+			design_name = _cstr(r.get("design_name") or r.get("custom_design_name") or "").strip()
+			if psi_name and frappe.db.exists("Planning Table", psi_name):
 				try:
-					gsm = cint(frappe.db.get_value("Planning Table", psi_name, "gsm") or 0)
-					if fabric_gsm <= 0 and gsm > 0:
-						fabric_gsm = gsm
+					if gsm <= 0:
+						gsm = cint(frappe.db.get_value("Planning Table", psi_name, "gsm") or 0)
+					if not design_name and frappe.db.has_column("Planning Table", "custom_design_name"):
+						design_name = _cstr(
+							frappe.db.get_value("Planning Table", psi_name, "custom_design_name") or ""
+						).strip()
+					if not design_code and frappe.db.has_column("Planning Table", "custom_design_code"):
+						design_code = _cstr(
+							frappe.db.get_value("Planning Table", psi_name, "custom_design_code") or ""
+						).strip()
 				except Exception:
 					pass
 			orders.append(
@@ -4319,6 +4959,8 @@ def get_gsm_lamination_order_board(run_date=None, unit=None, lamination_process=
 					"fabric_gsm": fabric_gsm,
 					"lam_gsm": lam_gsm,
 					"bopp_gsm": bopp_gsm,
+					"design_code": design_code,
+					"design_name": design_name,
 					"pp_docstatus": cint(r.get("pp_docstatus") or 1),
 					"planned_date": str(r.get("planned_date") or r.get("date") or run_date),
 					# Planning Table row name — required for Create SPR
@@ -4408,7 +5050,8 @@ def gsm_lamination_input_context(spr_name=None, input_kind=None):
 	cur = []
 	for p in ctx.get("current_picks") or []:
 		ic = _cstr(p.get("item_code") or "")
-		if _gsm_rm_input_kind(ic) != kind:
+		pk = _cstr(p.get("input_kind") or "").lower() or _gsm_rm_input_kind(ic)
+		if pk != kind:
 			continue
 		cur.append(p)
 
@@ -4419,7 +5062,7 @@ def gsm_lamination_input_context(spr_name=None, input_kind=None):
 		"is_lamination": 1 if spr_doc_is_lamination(spr) else cint(spr.get("custom_is_lamination") or 0),
 		"input_kind": kind,
 		"allowed": True,
-		"needs_picks": cint(ctx.get("needs_picks") or 0),
+		"needs_picks": 1 if rm_options else cint(ctx.get("needs_picks") or 0),
 		"rm_options": rm_options,
 		"current_picks": cur,
 		"all_current_picks": ctx.get("current_picks") or [],
@@ -4462,9 +5105,10 @@ def gsm_lamination_prepare_input_rows(spr_name=None, input_kind=None, num_rolls=
 
 
 @frappe.whitelist(methods=["GET", "POST"])
-def gsm_lamination_save_input_picks(spr_name=None, picks_json=None, merge_with_other_kind=1):
-	"""Save fabric/bopp input rows onto SPR fabric_batch_picks (merge keeps the other kind)."""
+def gsm_lamination_save_input_picks(spr_name=None, picks_json=None, merge_with_other_kind=1, input_kind=None):
+	"""Save fabric picks to fabric_batch_picks and BOPP picks to bopp_batch_picks."""
 	from production_entry.production_planning.doctype.shaft_production_run.shaft_production_run import (
+		spr_save_bopp_batch_picks,
 		spr_save_fabric_batch_picks,
 	)
 
@@ -4483,8 +5127,25 @@ def gsm_lamination_save_input_picks(spr_name=None, picks_json=None, merge_with_o
 		if wo and ic and bn and q > 0:
 			new_picks.append({"work_order": wo, "item_code": ic, "batch_no": bn, "qty": q})
 
+	kind = _cstr(input_kind).strip().lower()
+	if not kind and new_picks:
+		kind = _gsm_rm_input_kind(new_picks[0]["item_code"])
+	if kind not in ("fabric", "bopp"):
+		kind = "fabric"
+
+	# Prefer dedicated tables when available; fall back to legacy merge into fabric_batch_picks.
+	has_bopp_table = False
+	try:
+		has_bopp_table = bool(frappe.get_meta("Shaft Production Run").has_field("bopp_batch_picks"))
+	except Exception:
+		has_bopp_table = False
+
+	if has_bopp_table:
+		if kind == "bopp":
+			return spr_save_bopp_batch_picks(spr_name=spr_name, picks_json=new_picks)
+		return spr_save_fabric_batch_picks(spr_name=spr_name, picks_json=new_picks)
+
 	if cint(merge_with_other_kind):
-		# Keep existing picks that are the opposite kind of this save batch
 		spr = frappe.get_doc("Shaft Production Run", spr_name)
 		incoming_kinds = {_gsm_rm_input_kind(p["item_code"]) for p in new_picks}
 		keep = []
@@ -4542,6 +5203,52 @@ def gsm_lamination_add_output_rolls(spr_name=None, job_id=None, rolls_per_combin
 
 
 @frappe.whitelist(methods=["GET", "POST"])
+def gsm_sheet_cutting_add_roll_rows(
+	spr_name=None,
+	bundle_row_name=None,
+	bundle_row_idx=None,
+	exact_roll_lines=None,
+):
+	"""Add sheet-cutting / bag roll lines from Bundle Calculation (same as SPR Create Entry).
+
+	- exact_roll_lines omitted/0 → add no_of_bundles lines (desk Create Entry)
+	- exact_roll_lines > 0 → add that many lines (GSM Add Roll Row)
+	"""
+	from production_entry.production_planning.doctype.shaft_production_run.shaft_production_run import (
+		append_bundle_roll_lines_and_save,
+	)
+
+	spr_name = _cstr(spr_name).strip()
+	if not spr_name or not frappe.db.exists("Shaft Production Run", spr_name):
+		frappe.throw(_("Shaft Production Run not found"))
+
+	# Ensure sheet-cutting flag so bundle Create Entry rules apply
+	if frappe.get_meta("Shaft Production Run").has_field("custom_is_sheet_cutting"):
+		spr = frappe.get_doc("Shaft Production Run", spr_name)
+		if not cint(spr.get("custom_is_sheet_cutting") or 0) and not cint(
+			spr.get("custom_is_box_bag") or 0
+		):
+			frappe.db.set_value(
+				"Shaft Production Run",
+				spr_name,
+				"custom_is_sheet_cutting",
+				1,
+				update_modified=False,
+			)
+
+	exact_n = cint(exact_roll_lines or 0)
+	args = {"shaft_production_run": spr_name}
+	if bundle_row_name:
+		args["bundle_row_name"] = bundle_row_name
+	elif bundle_row_idx is not None and str(bundle_row_idx).strip() != "":
+		args["bundle_row_idx"] = cint(bundle_row_idx)
+	if exact_n > 0:
+		args["exact_roll_lines"] = exact_n
+
+	return append_bundle_roll_lines_and_save(**args)
+
+
+@frappe.whitelist(methods=["GET", "POST"])
 def get_gsm_pp_shaft_details(pp_ids=None):
 	"""GSM Shaft Details popup — read PP shaft table (no SPR required)."""
 	pp_ids = _parse_json_arg(pp_ids, [])
@@ -4556,12 +5263,18 @@ def get_gsm_pp_shaft_details(pp_ids=None):
 			out.append({"pp_id": pp_id, "status": "error", "message": _("Production Plan not found")})
 			continue
 		pp = frappe.get_doc("Production Plan", pp_id)
+		packing = _gsm_packing_for_pp_spr(pp_id) or ""
+		consumption = _gsm_pp_consumption_fields(pp_id)
 		out.append(
 			{
 				"pp_id": pp_id,
 				"status": "ok",
 				"order_code": _gsm_order_code_for_pp(pp_id),
 				"label_type": _gsm_label_type_for_pp_spr(pp_id) or "",
+				"packing": packing,
+				"custom_packing": packing,
+				"custom_polybag_consumption": consumption.get("custom_polybag_consumption") or "",
+				"custom_insert_core_consumption": consumption.get("custom_insert_core_consumption") or "",
 				"shaft_rows": _gsm_pp_shaft_rows(pp),
 			}
 		)
@@ -4621,15 +5334,330 @@ def _gsm_stamp_roll_job(spr_name, roll_payload):
 		frappe.db.set_value("Shaft Production Run Item", row.name, "job", job_id, update_modified=False)
 
 
+def _gsm_require_roll_entry_fields(
+	roll_payload, board_slug=None, process_scope=None, spr_name=None
+):
+	"""Save Row field gates — fabric vs sheet-cutting boards differ."""
+	payload = roll_payload if isinstance(roll_payload, dict) else _parse_json_arg(roll_payload, {})
+	if not isinstance(payload, dict):
+		payload = {}
+	missing = []
+	if flt(payload.get("gross_weight") or 0) <= 0:
+		missing.append(_("Gross Weight (Kg)"))
+
+	if _gsm_is_sheet_cutting_pe_board(
+		board_slug=board_slug,
+		process_scope=process_scope,
+		payload=payload,
+		spr_name=spr_name,
+	):
+		if cint(payload.get("custom_pcs_per_bundle") or 0) <= 0:
+			missing.append(_("Pcs per Bundle"))
+		if cint(payload.get("custom_bundle_per_bora") or 0) <= 0:
+			missing.append(_("Bundle per Bora"))
+		if not _cstr(payload.get("custom_bora") or ""):
+			missing.append(_("Bora"))
+		if missing:
+			frappe.throw(_("Enter {0} before saving.").format(", ".join(missing)))
+		return
+
+	if flt(payload.get("produced_length_mtrs") or 0) <= 0:
+		missing.append(_("Produced Length (MTR)"))
+	core_name = _cstr(payload.get("custom_core_width_mm") or payload.get("core_width_mm") or "")
+	if not core_name:
+		missing.append(_("Core Width"))
+	elif _gsm_core_type_rows(core_name) and not _cstr(
+		payload.get("custom_core_type") or payload.get("core_type") or ""
+	):
+		missing.append(_("Core Type"))
+	if flt(payload.get("custom_diameter_inches") or payload.get("custom_diameter") or 0) <= 0:
+		missing.append(_("Diameter (inches)"))
+	# Bay stays mandatory on GSM Production Entry only; other PE pages may omit it.
+	require_bay = _gsm_is_fabric_pe_board(board_slug=board_slug, process_scope=process_scope)
+	if require_bay and not _cstr(payload.get("custom_bay") or ""):
+		missing.append(_("Bay"))
+
+	# Production Plan Yes/No add-ons — only when flag is Yes (No/blank = optional).
+	pp_id = _cstr(payload.get("pp_id") or "").strip()
+	if not pp_id and spr_name and frappe.db.exists("Shaft Production Run", spr_name):
+		pp_id = _cstr(frappe.db.get_value("Shaft Production Run", spr_name, "production_plan") or "")
+	consumption = _gsm_pp_consumption_fields(pp_id) if pp_id else {}
+	poly_flag = _cstr(consumption.get("custom_polybag_consumption") or "").strip().lower()
+	if poly_flag == "yes":
+		ps = _cstr(payload.get("custom_polybag_size") or "").strip()
+		if not ps or ps in ("-", "—"):
+			missing.append(_("Polybag Size"))
+		if flt(payload.get("custom_polybag_kgs") or 0) <= 0:
+			missing.append(_("Polybag (Kgs)"))
+	ic_flag = _cstr(consumption.get("custom_insert_core_consumption") or "").strip().lower()
+	if ic_flag == "yes":
+		if not cint(payload.get("custom_insert_core") or payload.get("insert_core") or 0):
+			missing.append(_("Insert Core"))
+		ic_width = _cstr(payload.get("custom_insert_core_width_mm") or "").strip()
+		if not ic_width or ic_width in ("-", "—"):
+			missing.append(_("Insert Core Width"))
+		ic_type = _cstr(
+			payload.get("custom_insert_core_type") or payload.get("insert_core_type") or ""
+		).strip()
+		if not ic_type or ic_type in ("-", "—"):
+			missing.append(_("Insert Core Type"))
+		if flt(payload.get("custom_insert_core_base_weight_kgs") or 0) <= 0:
+			missing.append(_("Insert Core Base Wt (Kg)"))
+
+	if missing:
+		frappe.throw(_("Enter {0} before saving.").format(", ".join(missing)))
+
+
+def _gsm_sheet_cutting_net_from_gross(gross_weight, weight_per_bora) -> float:
+	"""Sheet cutting: Net = Gross − Weight per Bora."""
+	gw = flt(gross_weight)
+	bw = flt(weight_per_bora)
+	if gw <= 0:
+		return 0.0
+	net = gw - bw
+	return flt(net if net > 0 else 0.0, 3)
+
+
+def _gsm_recalc_saved_roll_net_weight(spr_name, roll_payload, roll_line=None):
+	"""Recompute net after save — fabric uses core/polybag; sheet cutting uses bora weight."""
+	payload = roll_payload if isinstance(roll_payload, dict) else _parse_json_arg(roll_payload, {})
+	if not isinstance(payload, dict):
+		payload = {}
+	batch_no = _cstr(payload.get("batch_no")).strip()
+	if not batch_no or not spr_name:
+		return None
+	spi_meta = frappe.get_meta("Shaft Production Run Item")
+	fields = [
+		"name",
+		"gross_weight",
+		"net_weight",
+		"width_inch",
+		"custom_core_width_mm",
+		"custom_core_type",
+		"custom_polybag_kgs",
+		"produced_length_mtrs",
+		"meter_roll",
+		"produced_gsm",
+	]
+	if spi_meta.has_field("custom_bora"):
+		fields.append("custom_bora")
+	if spi_meta.has_field("custom_weight_per_bora"):
+		fields.append("custom_weight_per_bora")
+	for fn in (
+		"custom_insert_core",
+		"custom_insert_core_width_mm",
+		"custom_insert_core_base_weight_kgs",
+	):
+		if spi_meta.has_field(fn):
+			fields.append(fn)
+	row = frappe.db.get_value(
+		"Shaft Production Run Item",
+		{"parent": spr_name, "batch_no": batch_no},
+		fields,
+		as_dict=True,
+	)
+	if not row:
+		return None
+	gw = flt(payload.get("gross_weight") or row.get("gross_weight") or 0)
+	bora = _cstr(payload.get("custom_bora") or row.get("custom_bora") or "")
+	bora_wt = flt(payload.get("custom_weight_per_bora") or row.get("custom_weight_per_bora") or 0)
+	if bora or bora_wt > 0:
+		if gw <= 0:
+			return None
+		new_net = _gsm_sheet_cutting_net_from_gross(gw, bora_wt)
+		updates = {}
+		if abs(flt(row.get("net_weight")) - flt(new_net)) > 0.0001:
+			updates["net_weight"] = new_net
+		if updates:
+			frappe.db.set_value("Shaft Production Run Item", row.name, updates, update_modified=False)
+		if isinstance(roll_line, dict):
+			roll_line["net_weight"] = new_net
+		return new_net
+
+	core_type = _cstr(
+		payload.get("custom_core_type")
+		or payload.get("core_type")
+		or row.get("custom_core_type")
+		or ""
+	)
+	core_link = _cstr(row.get("custom_core_width_mm") or payload.get("custom_core_width_mm") or "")
+	wi = flt(payload.get("width_inch") or row.get("width_inch") or 0)
+	poly = flt(payload.get("custom_polybag_kgs") or row.get("custom_polybag_kgs") or 0)
+	insert_on = cint(
+		payload.get("custom_insert_core")
+		if payload.get("custom_insert_core") is not None
+		else row.get("custom_insert_core") or 0
+	)
+	insert_link = _cstr(
+		payload.get("custom_insert_core_width_mm") or row.get("custom_insert_core_width_mm") or ""
+	)
+	insert_bw = flt(
+		payload.get("custom_insert_core_base_weight_kgs")
+		if payload.get("custom_insert_core_base_weight_kgs") is not None
+		else row.get("custom_insert_core_base_weight_kgs") or 0
+	)
+	if gw <= 0 or wi <= 0:
+		return None
+	new_net = _gsm_calc_roll_net_weight_kg(
+		gw,
+		wi,
+		core_link,
+		poly,
+		core_type,
+		insert_core=insert_on,
+		insert_core_link=insert_link,
+		insert_core_base_weight_kgs=insert_bw,
+	)
+	updates = {}
+	if abs(flt(row.get("net_weight")) - flt(new_net)) > 0.0001:
+		updates["net_weight"] = new_net
+	length = flt(payload.get("produced_length_mtrs") or row.get("produced_length_mtrs") or row.get("meter_roll") or 0)
+	if new_net > 0 and wi > 0 and length > 0:
+		new_gsm = flt((new_net * 1000.0) / (wi * length * 0.0254), 2)
+		if abs(flt(row.get("produced_gsm")) - new_gsm) > 0.0001:
+			updates["produced_gsm"] = new_gsm
+	if core_type and _cstr(row.get("custom_core_type")) != core_type:
+		# keep label form when stamp already ran
+		pass
+	if updates:
+		frappe.db.set_value("Shaft Production Run Item", row.name, updates, update_modified=False)
+	if isinstance(roll_line, dict):
+		roll_line["net_weight"] = new_net
+		if "produced_gsm" in updates:
+			roll_line["produced_gsm"] = updates["produced_gsm"]
+		if core_type:
+			roll_line["custom_core_type"] = _cstr(roll_line.get("custom_core_type") or core_type)
+			roll_line["core_type"] = _cstr(roll_line.get("core_type") or core_type)
+	return new_net
+
+
 @frappe.whitelist(methods=["GET", "POST"])
-def save_gsm_roll_line(spr_name, roll_payload, shift=None):
+def get_draft_spr_map_for_pps(pp_ids=None):
+	"""Production Table: map Production Plan → latest draft SPR (for Submit Entry after New SPR)."""
+	raw = pp_ids
+	if isinstance(raw, str):
+		s = raw.strip()
+		if s.startswith("["):
+			raw = _parse_json_arg(s, [])
+		else:
+			raw = [x.strip() for x in s.split(",") if x.strip()]
+	if not isinstance(raw, (list, tuple)):
+		raw = []
+	out = {}
+	for pp in raw:
+		pp_id = _cstr(pp).strip()
+		if not pp_id or pp_id in out:
+			continue
+		name = frappe.db.get_value(
+			"Shaft Production Run",
+			{"production_plan": pp_id, "docstatus": 0},
+			"name",
+			order_by="modified desc",
+		)
+		if name:
+			out[pp_id] = _cstr(name).strip()
+	return out
+
+
+@frappe.whitelist(methods=["GET", "POST"])
+def save_gsm_roll_line(spr_name, roll_payload, shift=None, board_slug=None, process_scope=None):
 	"""GSM real-time Save Row — thin wrapper for Vue."""
+	_gsm_require_roll_entry_fields(
+		roll_payload,
+		board_slug=board_slug,
+		process_scope=process_scope,
+		spr_name=spr_name,
+	)
 	result = save_gsm_roll_line_to_spr(spr_name, roll_payload, shift=shift)
 	try:
 		_gsm_stamp_roll_job(spr_name, roll_payload)
 	except Exception:
 		frappe.log_error(frappe.get_traceback(), "gsm stamp roll job")
+	try:
+		stamped = _gsm_stamp_core_type(spr_name, roll_payload)
+		if isinstance(result, dict) and stamped:
+			roll_line = result.get("roll_line")
+			if isinstance(roll_line, dict):
+				roll_line["custom_core_type"] = stamped
+				roll_line["core_type"] = stamped
+			result["custom_core_type"] = stamped
+	except Exception:
+		frappe.log_error(frappe.get_traceback(), "gsm stamp core type")
+	try:
+		roll_line = result.get("roll_line") if isinstance(result, dict) else None
+		new_net = _gsm_recalc_saved_roll_net_weight(spr_name, roll_payload, roll_line)
+		if isinstance(result, dict) and new_net is not None:
+			result["net_weight"] = new_net
+	except Exception:
+		frappe.log_error(frappe.get_traceback(), "gsm recalc roll net after save")
 	return result
+
+
+def _gsm_attach_saved_core_type(line: dict):
+	"""Copy the saved core variant onto a grid row when the serializer omits it."""
+	if not isinstance(line, dict):
+		return
+	if _cstr(line.get("custom_core_type") or line.get("core_type")):
+		line["core_type"] = _cstr(line.get("core_type") or line.get("custom_core_type"))
+		line["custom_core_type"] = line["core_type"]
+		return
+	if not frappe.db.exists("DocType", "Shaft Production Run Item"):
+		return
+	if not frappe.get_meta("Shaft Production Run Item").has_field("custom_core_type"):
+		return
+	row_name = _cstr(line.get("spr_item_name") or line.get("name")).strip()
+	if not row_name or not frappe.db.exists("Shaft Production Run Item", row_name):
+		return
+	saved = _cstr(frappe.db.get_value("Shaft Production Run Item", row_name, "custom_core_type") or "")
+	if saved:
+		line["custom_core_type"] = saved
+		line["core_type"] = saved
+
+
+def _gsm_core_type_label(core_name, core_type) -> str:
+	"""Desk label for a saved core variant, for example 1\" - NORMAL."""
+	raw = _cstr(core_type).strip()
+	if not raw:
+		return ""
+	picked = _gsm_match_core_type_row(core_name, raw)
+	if picked and _cstr(picked.get("label")).strip():
+		return _cstr(picked.get("label")).strip()
+	if "|" in raw:
+		dia, kind = raw.split("|", 1)
+		return f"{dia} - {kind.strip().upper()}"
+	return raw
+
+
+def _gsm_stamp_core_type(spr_name, roll_payload):
+	"""Persist the selected Core Size child variant on the SPR roll row."""
+	payload = roll_payload if isinstance(roll_payload, dict) else _parse_json_arg(roll_payload, {})
+	if not isinstance(payload, dict):
+		return ""
+	if not frappe.get_meta("Shaft Production Run Item").has_field("custom_core_type"):
+		return ""
+	core_type = _gsm_core_type_label(
+		payload.get("custom_core_width_mm") or payload.get("core_width_mm"),
+		payload.get("custom_core_type") or payload.get("core_type"),
+	)
+	batch_no = _cstr(payload.get("batch_no")).strip()
+	if not batch_no:
+		return core_type
+	rows = frappe.get_all(
+		"Shaft Production Run Item",
+		filters={"parent": spr_name, "batch_no": batch_no},
+		fields=["name"],
+		limit=5,
+	)
+	if not rows:
+		return core_type
+	frappe.db.set_value(
+		"Shaft Production Run Item",
+		rows[0].name,
+		"custom_core_type",
+		core_type,
+		update_modified=False,
+	)
+	return core_type
 
 
 _LABEL_TEMPLATE_FLAG_FIELDS = (
@@ -4643,12 +5671,16 @@ _LABEL_TEMPLATE_FLAG_FIELDS = (
 	"show_customer_name",
 	"show_gsm",
 	"show_color",
+	"show_design_code_and_name",
+	"design_code_and_name",
 	"show_length",
 	"show_width",
 	"show_gw",
 	"show_nw",
 	"show_sheet_size",
 	"show_total_sheets",
+	"show_pcs_per_bundle",
+	"show_bundle_per_bora",
 	"show_roll_no",
 	"roll_no",
 	"show_order_code",
@@ -4706,6 +5738,7 @@ def get_label_template_print_spec(name=None):
 		("show_customer", "show_customer_name"),
 		("show_gsm", "gsm"),
 		("show_color", "color"),
+		("show_design_code_and_name", "design_code_and_name"),
 		("show_length", "length_mtr"),
 		("show_width", "width"),
 		("show_gw", "gross_weight"),
@@ -4716,10 +5749,17 @@ def get_label_template_print_spec(name=None):
 		("show_order_code", "order__party_code"),
 		("show_sheet_size", "sheet_size"),
 		("show_total_sheets", "total_sheets"),
+		("show_pcs_per_bundle", "pcs_per_bundle"),
+		("show_bundle_per_bora", "bundle_per_bora"),
 		("show_process", None),
+		("show_job_work_type", None),
 		("show_quality", None),
 		("entered_by", None),
 		("despatch_by", None),
+		("export_layout", None),
+		("show_po_number", None),
+		("show_hs_code", None),
+		("show_made_in", None),
 	)
 	fields = {}
 	for primary, alias in pairs:
@@ -4729,16 +5769,128 @@ def get_label_template_print_spec(name=None):
 	width_in, height_in = _label_template_size_inches(doc)
 	fields["width_in"] = width_in
 	fields["height_in"] = height_in
+	# Text options from Label Template (configurable — not hardcoded in print JS).
+	for text_fn in ("header_title", "default_hs_code", "made_in_text", "width_unit"):
+		if meta.has_field(text_fn):
+			fields[text_fn] = _cstr(doc.get(text_fn) or "")
 	base = _cstr(doc.get("base_template") or doc.get("label_name") or doc.name)
+	export_layout = cint(fields.get("export_layout") or 0)
+	if not export_layout:
+		bl = base.lower()
+		if (
+			"pp fabric" in bl
+			or "polypropylene" in bl
+			or "raha" in bl
+			or "fabric/netting" in bl
+		):
+			export_layout = 1
+			fields["export_layout"] = 1
 	return {
 		"from_template": 1,
 		"name": doc.name,
 		"label_name": _cstr(doc.get("label_name") or doc.name),
 		"base_template": base,
+		"export_layout": export_layout,
 		"label_size": _cstr(doc.get("label_size") or ""),
 		"width_in": width_in,
 		"height_in": height_in,
 		"fields": fields,
+	}
+
+
+@frappe.whitelist(methods=["GET", "POST"])
+def get_job_work_type_for_label(
+	production_plan=None,
+	item_code=None,
+	planning_sheet=None,
+	sales_order_item=None,
+):
+	"""Resolve Purpose / Job Work Type for roll labels (PP Item → Planning Table)."""
+	_gsm_require_desk_user()
+	production_plan = _cstr(production_plan).strip()
+	item_code = _cstr(item_code).strip()
+	planning_sheet = _cstr(planning_sheet).strip()
+	sales_order_item = _cstr(sales_order_item).strip()
+
+	purpose = ""
+	if production_plan and item_code and frappe.db.has_column("Production Plan Item", "custom_purpose"):
+		filters = {"parent": production_plan, "item_code": item_code}
+		if sales_order_item:
+			filters["sales_order_item"] = sales_order_item
+		purpose = _cstr(
+			frappe.db.get_value("Production Plan Item", filters, "custom_purpose") or ""
+		).strip()
+		if not purpose and sales_order_item:
+			purpose = _cstr(
+				frappe.db.get_value(
+					"Production Plan Item",
+					{"parent": production_plan, "item_code": item_code},
+					"custom_purpose",
+				)
+				or ""
+			).strip()
+
+	if not purpose and planning_sheet and item_code and frappe.db.has_column("Planning Table", "custom_purpose"):
+		filters = {"parent": planning_sheet, "item_code": item_code}
+		if sales_order_item:
+			filters["sales_order_item"] = sales_order_item
+		purpose = _cstr(frappe.db.get_value("Planning Table", filters, "custom_purpose") or "").strip()
+		if not purpose:
+			purpose = _cstr(
+				frappe.db.get_value(
+					"Planning Table",
+					{"parent": planning_sheet, "item_code": item_code},
+					"custom_purpose",
+				)
+				or ""
+			).strip()
+
+	return {"job_work_type": purpose, "custom_purpose": purpose}
+
+
+def _gsm_customer_display_name(customer):
+	"""Customer link on the SPR is an id (TN-0058). Labels need Customer.customer_name."""
+	customer = _cstr(customer).strip()
+	if not customer:
+		return ""
+	if frappe.db.exists("Customer", customer):
+		return _cstr(frappe.db.get_value("Customer", customer, "customer_name") or customer)
+	return customer
+
+
+@frappe.whitelist(methods=["GET", "POST"])
+def get_pp_fabric_label_extras(item_code=None, party_code=None, sales_order=None):
+	"""PO no + HS code for PP Fabric / Netting export label (operators may lack Item/SO Desk read)."""
+	_gsm_require_desk_user()
+	item_code = _cstr(item_code).strip()
+	party_code = _cstr(party_code).strip()
+	sales_order = _cstr(sales_order).strip()
+	hs = ""
+	if item_code and frappe.db.exists("Item", item_code):
+		if frappe.db.has_column("Item", "gst_hsn_code"):
+			hs = _cstr(frappe.db.get_value("Item", item_code, "gst_hsn_code"))
+	po = ""
+	so_name = sales_order
+	if not so_name and party_code and frappe.db.exists("DocType", "Planning sheet"):
+		so_name = _cstr(frappe.db.get_value("Planning sheet", {"party_code": party_code}, "sales_order"))
+	if so_name and frappe.db.exists("Sales Order", so_name) and frappe.db.has_column("Sales Order", "po_no"):
+		po = _cstr(frappe.db.get_value("Sales Order", so_name, "po_no"))
+	# Sample: use SO.po_no as-is when already "PO / REF". Only append party when po is a single token.
+	po_display = ""
+	if po:
+		if " / " in po or (party_code and party_code in po):
+			po_display = po
+		elif party_code and party_code not in po:
+			po_display = f"{po} / {party_code}"
+		else:
+			po_display = po
+	elif party_code:
+		po_display = party_code
+	return {
+		"hs_code": hs or "56039200",
+		"po_number": po_display,
+		"sales_order": so_name,
+		"party_code": party_code,
 	}
 
 
@@ -4749,8 +5901,15 @@ def get_gsm_spr_doc(spr_name):
 	spr_name = _cstr(spr_name).strip()
 	if not spr_name or not frappe.db.exists("Shaft Production Run", spr_name):
 		frappe.throw(_("Shaft Production Run not found"))
-	d = frappe.get_doc("Shaft Production Run", spr_name).as_dict()
-	spec = get_label_template_print_spec(d.get("custom_label"))
+	spr = frappe.get_doc("Shaft Production Run", spr_name)
+	d = spr.as_dict()
+	d["customer_name"] = _gsm_customer_display_name(d.get("customer") or d.get("custom_customer"))
+	# Mix-roll SPRs always print with Default label (ignore stale fabric-order custom_label).
+	label_name = d.get("custom_label")
+	if spr_doc_is_mix_roll(spr) or cint(d.get("is_mix_roll")):
+		label_name = normalize_label_template_link("Default") or "Default"
+		d["custom_label"] = label_name
+	spec = get_label_template_print_spec(label_name)
 	if spec:
 		d["_label_template"] = spec
 	return d
@@ -4769,13 +5928,26 @@ def get_gsm_spr_headers(spr_names=None):
 		fields.append("custom_unit")
 	if frappe.db.has_column("Shaft Production Run", "custom_label"):
 		fields.append("custom_label")
+	if frappe.db.has_column("Shaft Production Run", "custom_packing"):
+		fields.append("custom_packing")
+	if frappe.db.has_column("Shaft Production Run", "is_mix_roll"):
+		fields.append("is_mix_roll")
 	out = []
 	for name in names:
 		if not frappe.db.exists("Shaft Production Run", name):
 			continue
 		row = frappe.db.get_value("Shaft Production Run", name, fields, as_dict=True) or {}
 		if row.get("name"):
+			if cint(row.get("is_mix_roll")):
+				row["custom_label"] = normalize_label_template_link("Default") or "Default"
 			row["label_type"] = _gsm_label_type_display(row.get("custom_label") or "")
+			pp_id = _cstr(frappe.db.get_value("Shaft Production Run", name, "production_plan") or "")
+			packing = _cstr(row.get("custom_packing") or "") or _gsm_packing_for_pp_spr(pp_id, name)
+			row["packing"] = packing
+			row["custom_packing"] = packing
+			consumption = _gsm_pp_consumption_fields(pp_id)
+			row["custom_polybag_consumption"] = consumption.get("custom_polybag_consumption") or ""
+			row["custom_insert_core_consumption"] = consumption.get("custom_insert_core_consumption") or ""
 			out.append(row)
 	return {"sprs": out}
 
@@ -4806,6 +5978,10 @@ def get_warehouse_bays_for_unit(unit=None):
 		token = f"UNIT {parts[1]}" if len(parts) >= 2 and parts[1].isdigit() else norm
 	else:
 		token = norm
+
+	# TNSPL Lamination uses the same warehouse bays as Unit 4, including TC.
+	if "LAMINATION" in token:
+		token = "UNIT 4"
 
 	# Match "UNIT 1 | Rack …" (starts with) or contains "UNIT 1 |"
 	like_prefix = f"{token}%"
@@ -4846,7 +6022,66 @@ def get_warehouse_bays_for_unit(unit=None):
 				"description": _cstr(r.get("description")),
 			}
 		)
-	return out
+	return _with_common_bays(token, out, seen)
+
+
+def _common_bay_names_for_unit(token):
+	"""JC is the common bay for Units 1–3. TC is the common bay for Unit 4."""
+	if token in ("UNIT 1", "UNIT 2", "UNIT 3"):
+		return ["JC"]
+	if token == "UNIT 4":
+		return ["TC"]
+	return []
+
+
+def _ensure_common_warehouse_bay(bay_name):
+	labels = {"JC": "Jayashree Common", "TC": "Thusmaa Common"}
+	existing = frappe.db.get_value(
+		"Warehouse Bay",
+		{"bay_name": bay_name},
+		["name", "bay_name", "description"],
+		as_dict=True,
+	)
+	if existing:
+		return existing
+	try:
+		doc = frappe.get_doc(
+			{
+				"doctype": "Warehouse Bay",
+				"bay_name": bay_name,
+				"description": labels.get(bay_name, bay_name),
+			}
+		)
+		doc.insert(ignore_permissions=True)
+		frappe.db.commit()
+		return {
+			"name": doc.name,
+			"bay_name": doc.bay_name,
+			"description": doc.description,
+		}
+	except Exception:
+		frappe.log_error(frappe.get_traceback(), "ensure common warehouse bay")
+		return None
+
+
+def _with_common_bays(token, out, seen):
+	common = []
+	for bay_name in _common_bay_names_for_unit(token):
+		if bay_name in seen:
+			continue
+		row = _ensure_common_warehouse_bay(bay_name)
+		if not row:
+			continue
+		bn = _cstr(row.get("bay_name") or row.get("name") or bay_name)
+		seen.add(bn)
+		common.append(
+			{
+				"name": _cstr(row.get("name") or bn),
+				"bay_name": bn,
+				"description": _cstr(row.get("description")),
+			}
+		)
+	return common + out
 
 
 @frappe.whitelist(methods=["GET", "POST"])
@@ -4863,6 +6098,32 @@ def delete_gsm_bundle_packaging(spr_name, bundle_batch_no, child_roll_batches=No
 		bundle_batch_no=bundle_batch_no,
 		child_roll_batches=child_roll_batches,
 	)
+
+
+def _gsm_mix_spr_names_to_submit(run_date, shift, unit, session_sprs) -> list[str]:
+	"""Draft mix-roll SPRs for this GSM shift, from the payload and the session."""
+	names: list[str] = []
+	seen: set[str] = set()
+
+	def _add(spr_name):
+		spr_name = _cstr(spr_name).strip()
+		if not spr_name or spr_name in seen:
+			return
+		if not frappe.db.exists("Shaft Production Run", spr_name):
+			return
+		if not frappe.db.has_column("Shaft Production Run", "is_mix_roll"):
+			return
+		if not cint(frappe.db.get_value("Shaft Production Run", spr_name, "is_mix_roll")):
+			return
+		seen.add(spr_name)
+		names.append(spr_name)
+
+	for row in session_sprs or []:
+		if isinstance(row, dict):
+			_add(row.get("spr_name"))
+	for row in _gsm_mix_sprs_for_session(run_date, shift, unit):
+		_add(row.get("spr_name"))
+	return names
 
 
 def _gsm_submittable_pp_to_spr(pp_to_spr: dict, rolls_by_pp: dict) -> dict:
@@ -4921,13 +6182,17 @@ def submit_gsm_production_entry(
 				)
 			pp_to_spr[pp_id] = spr_name
 
-	if not pp_to_spr:
+	mix_spr_names = _gsm_mix_spr_names_to_submit(run_date, shift, unit, session_sprs)
+
+	if not pp_to_spr and not mix_spr_names:
 		frappe.throw(_("No SPR mapping in session"))
 
 	pp_to_spr_all = dict(pp_to_spr)
 
 	# Bundle packaging saves child rolls on SPR immediately; GSM grid may only show bundle summary rows.
+	# Drop resume-visibility rows that must never be re-imported (submitted SPR, already posted batch).
 	rolls_by_pp: dict[str, list] = {}
+	skipped_posted_batches = []
 	for roll in rolls:
 		if not isinstance(roll, dict):
 			continue
@@ -4936,16 +6201,85 @@ def submit_gsm_production_entry(
 		pp_id = _cstr(roll.get("pp_id")).strip()
 		if not pp_id:
 			continue
+		if cint(roll.get("spr_docstatus") or 0) == 1 or cint(roll.get("spr_submitted") or 0):
+			skipped_posted_batches.append(
+				{
+					"pp_id": pp_id,
+					"batch_no": _cstr(roll.get("batch_no")),
+					"reason": "already_submitted_row",
+				}
+			)
+			continue
+		bn = _cstr(roll.get("batch_no")).strip()
+		target_spr = _cstr(pp_to_spr.get(pp_id) or "").strip()
+		if bn and target_spr:
+			other = frappe.db.sql(
+				"""
+				select parent
+				from `tabShaft Production Run Item`
+				where batch_no = %s
+				  and parent != %s
+				limit 1
+				""",
+				(bn, target_spr),
+			)
+			if other:
+				skipped_posted_batches.append(
+					{
+						"pp_id": pp_id,
+						"batch_no": bn,
+						"reason": "already_on_other_spr",
+						"other_spr": _cstr(other[0][0]),
+					}
+				)
+			continue
 		rolls_by_pp.setdefault(pp_id, []).append(roll)
 
 	pp_to_spr = _gsm_submittable_pp_to_spr(pp_to_spr, rolls_by_pp)
-	if not pp_to_spr and not any(_gsm_spr_has_submittable_rolls(sn) for sn in pp_to_spr_all.values()):
+	if (
+		not pp_to_spr
+		and not any(_gsm_spr_has_submittable_rolls(sn) for sn in pp_to_spr_all.values())
+		and not any(_gsm_spr_has_submittable_rolls(sn) for sn in mix_spr_names)
+	):
 		frappe.throw(_("No roll lines to submit"))
+
+	# Draft-only submit — never re-import / re-submit already-submitted SPRs.
+	already_submitted_sprs = []
+	draft_pp_to_spr = {}
+	for pp_id, spr_name in pp_to_spr.items():
+		ds = cint(frappe.db.get_value("Shaft Production Run", spr_name, "docstatus") or 0)
+		if ds == 1:
+			already_submitted_sprs.append({"pp_id": pp_id, "spr_name": spr_name})
+		elif ds == 0:
+			draft_pp_to_spr[pp_id] = spr_name
+	pp_to_spr = draft_pp_to_spr
+
+	draft_mix_names = []
+	for spr_name in mix_spr_names:
+		ds = cint(frappe.db.get_value("Shaft Production Run", spr_name, "docstatus") or 0)
+		if ds == 1:
+			already_submitted_sprs.append({"pp_id": "", "spr_name": spr_name, "is_mix_roll": 1})
+		elif ds == 0:
+			draft_mix_names.append(spr_name)
+	mix_spr_names = draft_mix_names
+
+	if not pp_to_spr and not mix_spr_names:
+		if already_submitted_sprs:
+			return {
+				"status": "all_already_submitted",
+				"message": _("All SPRs are already submitted"),
+				"imported": [],
+				"submitted": [],
+				"failed": [],
+				"already_submitted": already_submitted_sprs,
+				"total_kg": 0,
+			}
+		frappe.throw(_("No draft SPRs left to submit"))
 
 	skipped_empty = [
 		{"pp_id": pp_id, "spr_name": spr_name}
 		for pp_id, spr_name in pp_to_spr_all.items()
-		if pp_id not in pp_to_spr
+		if pp_id not in pp_to_spr and pp_id not in {r["pp_id"] for r in already_submitted_sprs if r.get("pp_id")}
 	]
 
 	override_by_spr = {}
@@ -5038,9 +6372,30 @@ def submit_gsm_production_entry(
 			if reason and approved:
 				_gsm_apply_tolerance_override(spr_name, reason, approved)
 			doc = frappe.get_doc("Shaft Production Run", spr_name)
-			if cint(doc.docstatus) == 0:
-				doc.flags.ignore_permissions = True
-				doc.submit()
+			if cint(doc.docstatus) != 0:
+				# Race: another user submitted — do not overwrite / recount as new submit.
+				already_submitted_sprs.append({"pp_id": pp_id, "spr_name": spr_name})
+				continue
+			# Empty draft SPR (Create SPR with no Save Row yet) — never submit.
+			if not _gsm_spr_has_submittable_rolls(spr_name):
+				skipped_empty.append({"pp_id": pp_id, "spr_name": spr_name, "reason": "empty_draft"})
+				continue
+			# Auto-heal width↔FG mismatch before validate (combo shaft Save Row drift).
+			# Repair failure must not skip submit — submit always runs after reload.
+			try:
+				from production_entry.production_planning.doctype.shaft_production_run.shaft_production_run import (
+					repair_spr_roll_width_item_mismatch,
+				)
+
+				repair_spr_roll_width_item_mismatch(spr_name=spr_name, dry_run=0)
+			except Exception:
+				frappe.log_error(frappe.get_traceback(), f"GSM pre-submit width repair:{spr_name}")
+			doc = frappe.get_doc("Shaft Production Run", spr_name)
+			if cint(doc.docstatus) != 0:
+				already_submitted_sprs.append({"pp_id": pp_id, "spr_name": spr_name})
+				continue
+			doc.flags.ignore_permissions = True
+			doc.submit()
 			submitted.append(
 				{
 					"pp_id": pp_id,
@@ -5050,13 +6405,92 @@ def submit_gsm_production_entry(
 				}
 			)
 		except Exception as e:
-			submit_failed.append({"pp_id": pp_id, "spr_name": spr_name, "error": _spr_exc_message(e) or _cstr(e)})
+			# Submit may have committed docstatus=1 before a late hook/msgprint error
+			# (e.g. Auto-start / "Manufacture already posted"). Treat as success.
+			ds_now = cint(frappe.db.get_value("Shaft Production Run", spr_name, "docstatus") or 0)
+			err_txt = _spr_exc_message(e) or _cstr(e)
+			if ds_now == 1:
+				submitted.append(
+					{
+						"pp_id": pp_id,
+						"spr_name": spr_name,
+						"order_code": _cstr(
+							frappe.db.get_value("Shaft Production Run", spr_name, "custom_order_code") or ""
+						),
+						"recovered_after_error": 1,
+						"note": err_txt[:240],
+					}
+				)
+			else:
+				submit_failed.append({"pp_id": pp_id, "spr_name": spr_name, "error": err_txt})
+
+	fabric_names = set(pp_to_spr.values())
+	for spr_name in mix_spr_names:
+		if spr_name in fabric_names:
+			continue
+		try:
+			doc = frappe.get_doc("Shaft Production Run", spr_name)
+			if not spr_doc_is_mix_roll(doc):
+				continue
+			if cint(doc.docstatus) != 0:
+				# Already filtered above — skip without counting as a new submit.
+				continue
+			if not _gsm_spr_has_submittable_rolls(spr_name):
+				skipped_empty.append({"pp_id": "", "spr_name": spr_name, "reason": "empty_mix_draft"})
+				continue
+			# Mix rolls with 0 net weight are not ready — skip instead of failing the whole submit.
+			has_weight = any(flt(getattr(it, "net_weight", 0) or 0) > 0.01 for it in (doc.items or []))
+			if not has_weight:
+				skipped_empty.append({"pp_id": "", "spr_name": spr_name, "reason": "mix_zero_kg"})
+				continue
+			# Same auto-heal as fabric SPR path — mix Create Entry often stamps wrong cut FG.
+			try:
+				from production_entry.production_planning.doctype.shaft_production_run.shaft_production_run import (
+					repair_spr_roll_width_item_mismatch,
+				)
+
+				repair_spr_roll_width_item_mismatch(spr_name=spr_name, dry_run=0)
+				doc = frappe.get_doc("Shaft Production Run", spr_name)
+			except Exception:
+				frappe.log_error(frappe.get_traceback(), f"GSM mix pre-submit width repair:{spr_name}")
+			doc.flags.ignore_permissions = True
+			doc.submit()
+			try:
+				_mark_mix_roll_store_submitted_for_spr(spr_name)
+			except Exception:
+				frappe.log_error(frappe.get_traceback(), f"GSM mix store flag:{spr_name}")
+			submitted.append(
+				{
+					"pp_id": "",
+					"spr_name": spr_name,
+					"order_code": _cstr(doc.get("custom_order_code") or ""),
+					"roll_count": len(doc.items or []),
+					"is_mix_roll": 1,
+				}
+			)
+		except Exception as e:
+			ds_now = cint(frappe.db.get_value("Shaft Production Run", spr_name, "docstatus") or 0)
+			err_txt = _spr_exc_message(e) or _cstr(e)
+			if ds_now == 1:
+				submitted.append(
+					{
+						"pp_id": "",
+						"spr_name": spr_name,
+						"is_mix_roll": 1,
+						"recovered_after_error": 1,
+						"note": err_txt[:240],
+					}
+				)
+			else:
+				submit_failed.append({"pp_id": "", "spr_name": spr_name, "error": err_txt})
 
 	status = "ok"
 	if submit_failed and submitted:
 		status = "partial"
 	elif submit_failed and not submitted:
 		status = "failed"
+	elif not submitted and already_submitted_sprs and not submit_failed:
+		status = "all_already_submitted"
 
 	total_kg = 0.0
 	for row in submitted:
@@ -5072,6 +6506,133 @@ def submit_gsm_production_entry(
 		"submitted": submitted,
 		"failed": submit_failed,
 		"skipped_empty": skipped_empty,
+		"skipped_posted_batches": skipped_posted_batches,
+		"already_submitted": already_submitted_sprs,
+		"total_kg": round(total_kg, 2),
+		"message": (
+			_("All SPRs are already submitted")
+			if status == "all_already_submitted"
+			else None
+		),
+	}
+
+
+@frappe.whitelist(methods=["GET", "POST"])
+def submit_single_shaft_production_run(spr_name=None, tolerance_overrides=None):
+	"""Submit one draft SPR only (Production Table partial Submit Entry).
+
+	Does not touch other open SPRs on the same unit. Requires rolls already
+	saved on the SPR (Save Row / bundle packaging). Never overwrites a submitted SPR.
+	"""
+	spr_name = _cstr(spr_name).strip()
+	tolerance_overrides = _parse_json_arg(tolerance_overrides, [])
+	if not spr_name:
+		frappe.throw(_("SPR name required"))
+	if not frappe.db.exists("Shaft Production Run", spr_name):
+		frappe.throw(_("SPR {0} not found").format(spr_name))
+
+	doc = frappe.get_doc("Shaft Production Run", spr_name)
+	ds = cint(doc.docstatus)
+	if ds == 1:
+		return {
+			"status": "already_submitted",
+			"message": _("SPR {0} is already submitted — not overwritten").format(spr_name),
+			"spr_name": spr_name,
+			"submitted": [],
+			"failed": [],
+		}
+	if ds != 0:
+		frappe.throw(_("SPR {0} cannot be submitted (status {1})").format(spr_name, ds))
+
+	unit = _cstr(
+		doc.get("custom_unit") or doc.get("unit") or ""
+	).strip()
+	unit_norm = unit.title() if unit.lower().startswith("unit") else unit
+	if unit_norm not in ("Unit 1", "Unit 2", "Unit 3", "Unit 4"):
+		# Allow empty unit (legacy) but block Mixed / other boards.
+		if unit_norm and unit_norm not in ("Unit 1", "Unit 2", "Unit 3", "Unit 4"):
+			frappe.throw(
+				_("Partial Submit Entry is only for Unit 1–4 SPRs (got {0})").format(unit or "—")
+			)
+
+	if not _gsm_spr_has_submittable_rolls(spr_name):
+		return {
+			"status": "no_rolls",
+			"message": _(
+				"Save rolls in GSM Production Entry first (Save Row), then submit {0}."
+			).format(spr_name),
+			"spr_name": spr_name,
+			"submitted": [],
+			"failed": [],
+		}
+
+	override_by_spr = {}
+	for ov in tolerance_overrides or []:
+		if not isinstance(ov, dict):
+			continue
+		sn = _cstr(ov.get("spr_name")).strip()
+		if sn:
+			override_by_spr[sn] = ov
+
+	tolerance_orders = _gsm_tolerance_orders_from_sprs([spr_name])
+	if tolerance_orders:
+		ov = override_by_spr.get(spr_name) or {}
+		reason = _cstr(ov.get("reason") or ov.get("tolerance_override_reason")).strip()
+		approved = cint(ov.get("approved") or ov.get("tolerance_override_approved"))
+		if not (approved and reason):
+			return {
+				"status": "tolerance_required",
+				"orders": tolerance_orders,
+				"spr_name": spr_name,
+				"message": _("Tolerance approval required"),
+			}
+		_gsm_apply_tolerance_override(spr_name, reason, approved)
+
+	try:
+		doc = frappe.get_doc("Shaft Production Run", spr_name)
+		if cint(doc.docstatus) != 0:
+			return {
+				"status": "already_submitted",
+				"message": _("SPR {0} is already submitted — not overwritten").format(spr_name),
+				"spr_name": spr_name,
+				"submitted": [],
+				"failed": [],
+			}
+		# Auto-heal width↔FG before validate (combo / mix cut drift).
+		try:
+			from production_entry.production_planning.doctype.shaft_production_run.shaft_production_run import (
+				repair_spr_roll_width_item_mismatch,
+			)
+
+			repair_spr_roll_width_item_mismatch(spr_name=spr_name, dry_run=0)
+			doc = frappe.get_doc("Shaft Production Run", spr_name)
+		except Exception:
+			frappe.log_error(frappe.get_traceback(), f"GSM single pre-submit width repair:{spr_name}")
+		doc.flags.ignore_permissions = True
+		doc.submit()
+	except Exception as e:
+		return {
+			"status": "failed",
+			"spr_name": spr_name,
+			"submitted": [],
+			"failed": [{"spr_name": spr_name, "error": _spr_exc_message(e) or _cstr(e)}],
+			"message": _spr_exc_message(e) or _cstr(e),
+		}
+
+	total_kg = sum(flt(getattr(it, "net_weight", 0)) for it in (doc.items or []))
+	pp_id = _cstr(doc.get("production_plan") or "")
+	return {
+		"status": "ok",
+		"spr_name": spr_name,
+		"submitted": [
+			{
+				"pp_id": pp_id,
+				"spr_name": spr_name,
+				"order_code": _cstr(doc.get("custom_order_code") or ""),
+				"roll_count": len(doc.items or []),
+			}
+		],
+		"failed": [],
 		"total_kg": round(total_kg, 2),
 	}
 
@@ -5086,6 +6647,13 @@ def gsm_apply_bundle_packaging(
 	produced_length_mtrs=None,
 	pp_id=None,
 	width_mix=None,
+	custom_diameter_inches=None,
+	custom_cbm_cubic_meters=None,
+	custom_bay=None,
+	custom_core_width_mm=None,
+	custom_polybag_kgs=None,
+	core_type=None,
+	custom_core_type=None,
 ):
 	"""GSM Tools → Bundle packaging (fresh rolls + bundle sticker on SPR)."""
 	from production_entry.production_planning.doctype.shaft_production_run.shaft_production_run import (
@@ -5101,6 +6669,51 @@ def gsm_apply_bundle_packaging(
 		produced_length_mtrs=produced_length_mtrs,
 		pp_id=pp_id,
 		width_mix=width_mix,
+		custom_diameter_inches=custom_diameter_inches,
+		custom_cbm_cubic_meters=custom_cbm_cubic_meters,
+		custom_bay=custom_bay,
+		custom_core_width_mm=custom_core_width_mm,
+		custom_polybag_kgs=custom_polybag_kgs,
+		core_type=core_type or custom_core_type,
+		custom_core_type=custom_core_type or core_type,
+	)
+
+
+@frappe.whitelist(methods=["GET", "POST"])
+def gsm_update_bundle_pack_fields(
+	spr_name=None,
+	child_roll_batches=None,
+	bundle_batch_no=None,
+	job_id=None,
+	custom_diameter_inches=None,
+	custom_cbm_cubic_meters=None,
+	custom_bay=None,
+	produced_length_mtrs=None,
+	gross_weight=None,
+	custom_core_width_mm=None,
+	custom_polybag_kgs=None,
+	core_type=None,
+	custom_core_type=None,
+):
+	"""Slitting / GSM: Save Row on an existing bundle — diameter, bay, core, length, gross."""
+	from production_entry.production_planning.doctype.shaft_production_run.shaft_production_run import (
+		gsm_update_bundle_pack_fields as _gsm_update_bundle,
+	)
+
+	return _gsm_update_bundle(
+		spr_name=spr_name,
+		child_roll_batches=child_roll_batches,
+		bundle_batch_no=bundle_batch_no,
+		job_id=job_id,
+		custom_diameter_inches=custom_diameter_inches,
+		custom_cbm_cubic_meters=custom_cbm_cubic_meters,
+		custom_bay=custom_bay,
+		produced_length_mtrs=produced_length_mtrs,
+		gross_weight=gross_weight,
+		custom_core_width_mm=custom_core_width_mm,
+		custom_polybag_kgs=custom_polybag_kgs,
+		core_type=core_type or custom_core_type,
+		custom_core_type=custom_core_type or core_type,
 	)
 
 
@@ -5240,6 +6853,10 @@ _GSM_CHILD_FIELD_ALIASES: dict[str, tuple[str, ...]] = {
 	"wastage_qty": ("wastage_qty_kgs", "wastage_qty", "wastage_qt", "wastage"),
 	"net_wastage": ("net_wastage", "net_wastage_kg", "net_wastage_kgs"),
 	"one_shaft_gross": ("one_shaft_gross", "one_shaft_wastage", "one_shaft"),
+	"auto_wastage_kg": ("one_shaft_gross", "one_shaft_wastage", "one_shaft", "auto_wastage_kg"),
+	"manual_wastage_kg": ("manual_wastage_kg",),
+	"shaft_no": ("entry_pass_no",),
+	"entry_pass_no": ("entry_pass_no",),
 	"recycled": ("recycled_qty_kgs", "recycled_qty", "recycled", "recycled_kg"),
 	"recycled_qty": ("recycled_qty_kgs", "recycled_qty", "recycled", "recycled_kg"),
 	"available": ("available_qty_kgs", "available_qty", "available", "available_kg"),
@@ -5666,6 +7283,18 @@ def _gsm_child_row_dict(row, columns: list[dict]) -> dict:
 		if recy > 0:
 			out["recycled"] = recy
 			out["recycled_qty"] = recy
+		# Always expose per-shaft identity — custom fields may be omitted from column meta.
+		for k in (
+			"entry_pass_no",
+			"gsm_shaft_no",
+			"shaft_no",
+			"manual_wastage_kg",
+			"one_shaft_gross",
+			"recycle_to_next",
+			"custom_recycle_to_next",
+		):
+			if k in src and src.get(k) is not None:
+				out[k] = src.get(k)
 	return out
 
 
@@ -6175,13 +7804,419 @@ def _gsm_patty_preview_payload(spr, base_payload: dict | None = None) -> dict | 
 	}
 
 
-@frappe.whitelist(methods=["GET", "POST"])
-def set_gsm_patty_recycle_to_next(spr_name, row_name=None, job_id=None, recycle_to_next=0):
-	"""Toggle recycle_to_next on a *saved* Running Patty row only — no separate wastage calculate.
+def _gsm_patty_effective_kg(row) -> float:
+	"""manual_wastage_kg if > 0, else auto (one_shaft_gross / wastage qty for one shaft)."""
+	manual = flt(getattr(row, "manual_wastage_kg", None) if not isinstance(row, dict) else row.get("manual_wastage_kg"))
+	if manual > 0:
+		return flt(manual, 3)
+	if isinstance(row, dict):
+		auto = flt(
+			row.get("one_shaft_gross")
+			or row.get("one_shaft_wastage")
+			or row.get("one_shaft")
+			or row.get("auto_wastage_kg")
+			or 0
+		)
+		if auto <= 0:
+			shafts = max(cint(row.get("no_of_shafts") or 1), 1)
+			qty = flt(row.get("wastage_qty_kgs") or row.get("wastage_qty") or row.get("wastage") or 0)
+			auto = flt(qty / shafts, 3) if qty > 0 else 0.0
+		return flt(auto, 3)
+	auto = flt(
+		getattr(row, "one_shaft_gross", None)
+		or getattr(row, "one_shaft_wastage", None)
+		or getattr(row, "one_shaft", None)
+		or 0
+	)
+	if auto <= 0:
+		shafts = max(cint(getattr(row, "no_of_shafts", None) or 1), 1)
+		qty = flt(getattr(row, "wastage_qty_kgs", None) or getattr(row, "wastage", None) or 0)
+		auto = flt(qty / shafts, 3) if qty > 0 else 0.0
+	return flt(auto, 3)
 
-	Uses existing row one_shaft_gross / wastage_qty_kgs for net_wastage. SPR Client Scripts
-	own full Running Patty / Recycle table fills.
+
+def _gsm_item_shaft_no(item) -> int:
+	return max(
+		cint(
+			getattr(item, "custom_no_of_shaft", None)
+			or getattr(item, "no_of_shaft", None)
+			or getattr(item, "shaft_no", None)
+			or 0
+		),
+		0,
+	)
+
+
+def _gsm_job_shaft_nos_from_items(spr) -> dict[str, set[int]]:
+	"""job_id → set of shaft numbers from produced rolls."""
+	from production_entry.production_planning.doctype.shaft_production_run.shaft_production_run import (
+		_spr_is_real_roll_item_row,
+		_spr_roll_has_production,
+	)
+
+	out: dict[str, set[int]] = {}
+	for it in spr.items or []:
+		if not _spr_is_real_roll_item_row(it):
+			continue
+		try:
+			if not _spr_roll_has_production(it):
+				continue
+		except Exception:
+			pass
+		jid = _cstr(
+			getattr(it, "job", None)
+			or getattr(it, "job_id", None)
+			or getattr(it, "custom_job", None)
+			or ""
+		)
+		if not jid:
+			continue
+		shaft = _gsm_item_shaft_no(it)
+		if shaft <= 0:
+			shaft = 1
+		out.setdefault(jid, set()).add(shaft)
+	return out
+
+
+def _gsm_patty_row_shaft_no(row) -> int:
+	"""Per-shaft identity on Running Patty (field entry_pass_no — not shaft_no/no_of_shafts)."""
+	if isinstance(row, dict):
+		return cint(row.get("entry_pass_no") or 0)
+	return cint(getattr(row, "entry_pass_no", None) or 0)
+
+
+def _gsm_set_child_value(row, fieldname: str, value) -> None:
+	if not fieldname:
+		return
+	try:
+		row.set(fieldname, value)
+	except Exception:
+		setattr(row, fieldname, value)
+
+
+def _gsm_sync_recycled_from_shaft_patty(spr) -> int:
+	"""Rebuild auto Recycled Wastage from per-shaft Running Patty (recycle_to_next only).
+
+	Preserves manual / Patty-stock rows (job_id == 'Patty'). Effective kg per shaft when recycled.
 	"""
+	from production_entry.production_planning.doctype.shaft_production_run.shaft_production_run import (
+		_spr_patty_wastage_fieldname,
+		_spr_recycled_wastage_fieldname,
+		_spr_write_recycled_child_row,
+	)
+
+	patty_field = _spr_patty_wastage_fieldname()
+	rec_field = _spr_recycled_wastage_fieldname()
+	if not patty_field or not rec_field:
+		return 0
+
+	existing = list(spr.get(rec_field) or [])
+	keep = []
+	for row in existing:
+		jid = _cstr(getattr(row, "job_id", None) or getattr(row, "job", None) or "").lower()
+		if jid == "patty":
+			keep.append(row)
+
+	added = 0
+	child_dt = _gsm_recycled_child_doctype()
+	has_shaft = False
+	try:
+		has_shaft = frappe.get_meta(child_dt).has_field("entry_pass_no") or frappe.db.has_column(
+			child_dt, "entry_pass_no"
+		)
+	except Exception:
+		has_shaft = False
+
+	for w_row in spr.get(patty_field) or []:
+		if not cint(getattr(w_row, "recycle_to_next", None) or getattr(w_row, "custom_recycle_to_next", None) or 0):
+			continue
+		jid = _cstr(getattr(w_row, "job_id", None) or getattr(w_row, "job", None) or "")
+		if not jid:
+			continue
+		shaft_no = _gsm_patty_row_shaft_no(w_row) or 1
+		eff = _gsm_patty_effective_kg(w_row)
+		if eff <= 0:
+			continue
+		width = flt(
+			getattr(w_row, "width_inches", None)
+			or getattr(w_row, "width_inch", None)
+			or getattr(w_row, "width", None)
+			or 0
+		)
+		meter = flt(
+			getattr(w_row, "meter__roll_mtrs", None)
+			or getattr(w_row, "meter_roll_mtrs", None)
+			or getattr(w_row, "meter_per_roll", None)
+			or getattr(w_row, "meter__roll", None)
+			or 0
+		)
+		logical = {
+			"job_id": jid,
+			"entry_pass_no": shaft_no,
+			"quality": _cstr(getattr(w_row, "quality", None) or ""),
+			"color": _cstr(getattr(w_row, "color", None) or getattr(w_row, "colour", None) or ""),
+			"gsm": cint(getattr(w_row, "gsm", None) or 0),
+			"width_inch": width,
+			"width": width,
+			"meter_per_roll": meter,
+			"no_of_shafts": 1,
+			"available": eff,
+			"available_qty": eff,
+			"recycled": eff,
+			"recycled_qty": eff,
+			"wastage": eff,
+			"wastage_qty": eff,
+			"calculation_details": f"Shaft {shaft_no}: {eff:.3f} Kg recycled (effective)",
+		}
+		values = _spr_write_recycled_child_row(logical) or {}
+		if has_shaft:
+			values["entry_pass_no"] = shaft_no
+		if not values:
+			continue
+		keep.append(values)
+		added += 1
+
+	spr.set(rec_field, keep)
+	return added
+
+
+def _gsm_enrich_patty_row_display(spr, row_dict: dict, order_code: str = "") -> dict:
+	out = dict(row_dict or {})
+	auto = flt(
+		out.get("one_shaft_gross")
+		or out.get("one_shaft_wastage")
+		or out.get("one_shaft")
+		or out.get("auto_wastage_kg")
+		or 0
+	)
+	if auto <= 0:
+		shafts = max(cint(out.get("no_of_shafts") or 1), 1)
+		qty = flt(out.get("wastage_qty_kgs") or out.get("wastage_qty") or out.get("wastage") or 0)
+		auto = flt(qty / shafts, 3) if qty > 0 else 0.0
+	manual = flt(out.get("manual_wastage_kg") or 0)
+	out["auto_wastage_kg"] = flt(auto, 3)
+	out["manual_wastage_kg"] = flt(manual, 3)
+	out["effective_wastage_kg"] = flt(manual if manual > 0 else auto, 3)
+	# Prefer entry_pass_no (per-shaft idx). Ignore shaft_no when it looks like no_of_shafts/GSM.
+	shaft = cint(out.get("entry_pass_no") or 0)
+	if shaft <= 0:
+		cand = cint(out.get("gsm_shaft_no") or 0)
+		# gsm_shaft_no was misused as GSM on some rows — only accept small shaft indexes.
+		if 0 < cand <= 40:
+			shaft = cand
+	if shaft <= 0:
+		cand = cint(out.get("shaft_no") or 0)
+		nos = cint(out.get("no_of_shafts") or 0)
+		if 0 < cand <= 40 and cand != nos:
+			shaft = cand
+	if shaft <= 0:
+		shaft = 1
+	out["entry_pass_no"] = shaft
+	out["shaft_no"] = shaft  # GSM UI display alias
+	if order_code and not out.get("order_code"):
+		out["order_code"] = order_code
+	if order_code and not out.get("party_code"):
+		out["party_code"] = order_code
+	return out
+
+
+@frappe.whitelist(methods=["GET", "POST"])
+def ensure_gsm_patty_shaft_rows(spr_name):
+	"""Ensure one Running Patty row per (job_id, shaft_no). Updates auto only; keeps manual + recycle."""
+	from production_entry.production_planning.doctype.shaft_production_run.shaft_production_run import (
+		_gsm_publish_session_update,
+		_spr_compute_patty_wastage_by_job,
+		_spr_operation_lock,
+		_spr_patty_child_doctype,
+		_spr_patty_live_field_map,
+		_spr_patty_wastage_fieldname,
+		_spr_write_patty_child_row,
+	)
+
+	spr_name = _cstr(spr_name).strip()
+	if not spr_name or not frappe.db.exists("Shaft Production Run", spr_name):
+		frappe.throw(_("Shaft Production Run not found"))
+
+	with _spr_operation_lock(spr_name, "write", ttl_sec=90):
+		spr = frappe.get_doc("Shaft Production Run", spr_name)
+		if cint(spr.docstatus) != 0:
+			return {"status": "skipped_submitted", "spr_name": spr_name, "added": 0, "updated": 0}
+
+		field = _spr_patty_wastage_fieldname()
+		if not field:
+			frappe.throw(_("Running Patty Wastage is not configured on Shaft Production Run"))
+
+		child_dt = _spr_patty_child_doctype()
+		child_meta = frappe.get_meta(child_dt) if frappe.db.exists("DocType", child_dt) else None
+		has_shaft = bool(
+			child_meta
+			and (child_meta.has_field("entry_pass_no") or frappe.db.has_column(child_dt, "entry_pass_no"))
+		)
+		has_manual = bool(
+			child_meta and (child_meta.has_field("manual_wastage_kg") or frappe.db.has_column(child_dt, "manual_wastage_kg"))
+		)
+
+		try:
+			spr.calculate_produced_gsm(missing_only=True)
+		except Exception:
+			pass
+
+		computed = _spr_compute_patty_wastage_by_job(spr) or {}
+		job_shafts = _gsm_job_shaft_nos_from_items(spr)
+		# Fallback: use computed no_of_shafts when items lack shaft marks.
+		# Important: items often default missing shaft → {1}; if job has N shafts, expand.
+		for jid, logical in computed.items():
+			n = max(cint(logical.get("no_of_shafts") or 1), 1)
+			existing = job_shafts.get(jid) or set()
+			if not existing or (existing <= {1} and n > 1) or (len(existing) < n and max(existing or {0}) < n):
+				job_shafts[jid] = set(range(1, n + 1))
+
+		existing = list(spr.get(field) or [])
+		# Preserve manuals / recycle by (job, shaft) and legacy job-only rows
+		preserved: dict[tuple[str, int], dict] = {}
+		legacy_by_job: dict[str, dict] = {}
+		for row in existing:
+			jid = _cstr(getattr(row, "job_id", None) or getattr(row, "job", None) or "")
+			if not jid:
+				continue
+			shaft = _gsm_patty_row_shaft_no(row)
+			info = {
+				"manual_wastage_kg": flt(getattr(row, "manual_wastage_kg", None) or 0),
+				"recycle_to_next": cint(
+					getattr(row, "recycle_to_next", None) or getattr(row, "custom_recycle_to_next", None) or 0
+				),
+				"name": _cstr(getattr(row, "name", None) or ""),
+				"row": row,
+			}
+			if shaft > 0:
+				preserved[(jid, shaft)] = info
+			else:
+				legacy_by_job[jid] = info
+
+		desired_keys: list[tuple[str, int, dict]] = []
+		for jid, shafts in sorted(job_shafts.items(), key=lambda x: x[0]):
+			logical = computed.get(jid) or {}
+			if flt(logical.get("one_shaft_gross") or logical.get("wastage") or 0) <= 0 and not shafts:
+				continue
+			tail = flt(logical.get("one_shaft_gross") or 0)
+			if tail <= 0:
+				n = max(cint(logical.get("no_of_shafts") or 1), 1)
+				tail = flt(flt(logical.get("wastage") or logical.get("wastage_qty") or 0) / n, 3)
+			if tail <= 0:
+				continue
+			for shaft in sorted(shafts):
+				desired_keys.append((jid, shaft, logical))
+
+		# Direct DB rewrite — bypass SPR before_save backfill (job-level remap).
+		live = _spr_patty_live_field_map()
+		one_fn = live.get("one_shaft") or "one_shaft_gross"
+		w_fn = live.get("wastage_qty") or "wastage_qty_kgs"
+		net_fn = live.get("net_wastage") or "net_wastage"
+		width_fn = live.get("width") or "width_inches"
+		meter_fn = live.get("meter") or "meter__roll_mtrs"
+		flag_fn = live.get("recycle_to_next") or "recycle_to_next"
+		if child_meta and child_meta.has_field("custom_recycle_to_next") and not child_meta.has_field(
+			"recycle_to_next"
+		):
+			flag_fn = "custom_recycle_to_next"
+
+		frappe.db.delete(child_dt, {"parent": spr_name, "parenttype": "Shaft Production Run"})
+		added = 0
+		updated = 0
+		idx = 0
+		for jid, shaft, logical in desired_keys:
+			prev = preserved.get((jid, shaft)) or {}
+			if not prev and shaft == 1 and jid in legacy_by_job:
+				prev = legacy_by_job.get(jid) or {}
+			tail = flt(logical.get("one_shaft_gross") or 0)
+			if tail <= 0:
+				n = max(cint(logical.get("no_of_shafts") or 1), 1)
+				tail = flt(flt(logical.get("wastage") or 0) / n, 3)
+			manual = flt(prev.get("manual_wastage_kg") or 0)
+			flag = cint(prev.get("recycle_to_next") or 0)
+			eff = flt(manual if manual > 0 else tail, 3)
+			idx += 1
+			row_doc = {
+				"doctype": child_dt,
+				"parent": spr_name,
+				"parenttype": "Shaft Production Run",
+				"parentfield": field,
+				"idx": idx,
+				"job_id": jid,
+				"quality": _cstr(logical.get("quality") or ""),
+				"color": _cstr(logical.get("color") or ""),
+				"gsm": cint(logical.get("gsm") or 0),
+				width_fn: flt(logical.get("width_inch") or logical.get("width") or 0),
+				meter_fn: flt(logical.get("meter_per_roll") or 0),
+				"no_of_shafts": 1,
+				one_fn: tail,
+				w_fn: tail,
+				flag_fn: flag,
+			}
+			if net_fn:
+				row_doc[net_fn] = 0.0 if flag else eff
+			if has_shaft:
+				row_doc["entry_pass_no"] = shaft
+			# Keep shaft_no in sync for any desk column still bound to it.
+			if child_meta and child_meta.has_field("shaft_no"):
+				row_doc["shaft_no"] = shaft
+			if has_manual:
+				row_doc["manual_wastage_kg"] = manual
+			if child_meta and child_meta.has_field("item"):
+				row_doc["item"] = _cstr(logical.get("item") or logical.get("item_code") or "")
+			if child_meta and child_meta.has_field("item_name"):
+				row_doc["item_name"] = _cstr(logical.get("item_name") or "")
+			frappe.get_doc(row_doc).db_insert()
+			if prev.get("name"):
+				updated += 1
+			else:
+				added += 1
+
+		# Reload + sync recycle without triggering patty backfill rewrite
+		spr = frappe.get_doc("Shaft Production Run", spr_name)
+		_gsm_sync_recycled_from_shaft_patty(spr)
+		# Persist recycle table only via db
+		rec_field = None
+		try:
+			from production_entry.production_planning.doctype.shaft_production_run.shaft_production_run import (
+				_spr_recycled_wastage_fieldname,
+				_spr_recycled_child_doctype,
+			)
+
+			rec_field = _spr_recycled_wastage_fieldname()
+			rec_dt = _spr_recycled_child_doctype()
+		except Exception:
+			rec_field, rec_dt = None, None
+		if rec_field and rec_dt:
+			frappe.db.delete(rec_dt, {"parent": spr_name, "parenttype": "Shaft Production Run"})
+			for i, row in enumerate(spr.get(rec_field) or [], 1):
+				vals = row.as_dict() if hasattr(row, "as_dict") else dict(row)
+				vals.pop("name", None)
+				vals.update(
+					{
+						"doctype": rec_dt,
+						"parent": spr_name,
+						"parenttype": "Shaft Production Run",
+						"parentfield": rec_field,
+						"idx": i,
+					}
+				)
+				frappe.get_doc(vals).db_insert()
+
+		frappe.db.commit()
+		_gsm_publish_session_update(frappe.get_doc("Shaft Production Run", spr_name))
+		return {
+			"status": "ok",
+			"spr_name": spr_name,
+			"added": added,
+			"updated": updated,
+			"rows": len(desired_keys),
+		}
+
+
+@frappe.whitelist(methods=["GET", "POST"])
+def save_gsm_patty_manual_wastage(spr_name, rows=None, row_name=None, manual_wastage_kg=None, recycle_to_next=None):
+	"""Save manual wastage (+ optional recycle) on one or many Running Patty shaft rows."""
 	from production_entry.production_planning.doctype.shaft_production_run.shaft_production_run import (
 		_gsm_publish_session_update,
 		_spr_operation_lock,
@@ -6191,91 +8226,155 @@ def set_gsm_patty_recycle_to_next(spr_name, row_name=None, job_id=None, recycle_
 	)
 
 	spr_name = _cstr(spr_name).strip()
-	row_name = _cstr(row_name).strip()
-	job_id = _cstr(job_id).strip()
-	flag = 1 if cint(recycle_to_next) else 0
-
 	if not spr_name or not frappe.db.exists("Shaft Production Run", spr_name):
 		frappe.throw(_("Shaft Production Run not found"))
 
-	if row_name.startswith("preview::"):
-		frappe.throw(
-			_("Cannot toggle Recycle on a preview row. Open Shaft Production Run so wastage scripts fill the table first.")
-		)
+	updates = []
+	if rows:
+		if isinstance(rows, str):
+			import json
 
-	child_dt = _spr_patty_child_doctype()
-	child_meta = frappe.get_meta(child_dt) if frappe.db.exists("DocType", child_dt) else None
-	flag_field = None
-	if child_meta:
-		for cand in ("recycle_to_next", "custom_recycle_to_next"):
-			if child_meta.has_field(cand):
-				flag_field = cand
-				break
-	if not flag_field:
-		frappe.throw(_("Recycle to Next is not on Running Patty Wastage. Please migrate."))
+			rows = json.loads(rows)
+		updates = list(rows or [])
+	elif row_name:
+		updates = [
+			{
+				"row_name": row_name,
+				"manual_wastage_kg": manual_wastage_kg,
+				"recycle_to_next": recycle_to_next,
+			}
+		]
+	if not updates:
+		frappe.throw(_("No Running Patty rows to save"))
 
 	with _spr_operation_lock(spr_name, "write", ttl_sec=60):
-		spr = frappe.get_doc("Shaft Production Run", spr_name)
-		if cint(spr.docstatus) != 0:
+		if cint(frappe.db.get_value("Shaft Production Run", spr_name, "docstatus")) != 0:
 			frappe.throw(_("Cannot update a submitted Shaft Production Run"))
 
 		field = _spr_patty_wastage_fieldname()
 		if not field:
 			frappe.throw(_("Running Patty Wastage is not configured on Shaft Production Run"))
 
-		target = None
-		for row in spr.get(field) or []:
-			if row_name and _cstr(row.name) == row_name:
-				target = row
-				break
-			row_job = _cstr(getattr(row, "job_id", None) or getattr(row, "job", None) or "")
-			if job_id and row_job == job_id:
-				target = row
-				break
-
-		if target is None:
-			frappe.throw(
-				_("No saved Running Patty row found. Let Shaft Production Run wastage scripts fill the table first.")
-			)
-
+		child_dt = _spr_patty_child_doctype()
+		child_meta = frappe.get_meta(child_dt) if frappe.db.exists("DocType", child_dt) else None
 		live = _spr_patty_live_field_map()
 		net_fn = live.get("net_wastage") or ("net_wastage" if child_meta and child_meta.has_field("net_wastage") else None)
-		one_fn = live.get("one_shaft") or "one_shaft_gross"
-		tail = flt(getattr(target, one_fn, None) or getattr(target, "one_shaft_gross", None) or 0)
-		if tail <= 0:
-			w_fn = live.get("wastage_qty") or "wastage_qty_kgs"
-			shafts = max(cint(getattr(target, "no_of_shafts", None) or 1), 1)
-			qty = flt(getattr(target, w_fn, None) or getattr(target, "wastage_qty_kgs", None) or 0)
-			tail = flt(qty / shafts, 3) if qty > 0 else 0.0
+		flag_field = "recycle_to_next"
+		if child_meta:
+			if child_meta.has_field("recycle_to_next"):
+				flag_field = "recycle_to_next"
+			elif child_meta.has_field("custom_recycle_to_next"):
+				flag_field = "custom_recycle_to_next"
 
+		saved = 0
+		for upd in updates:
+			rn = _cstr((upd or {}).get("row_name") or (upd or {}).get("name") or "")
+			if not rn or not frappe.db.exists(child_dt, rn):
+				continue
+			row_vals = frappe.db.get_value(child_dt, rn, ["*"], as_dict=True) or {}
+			set_vals = {}
+			if "manual_wastage_kg" in (upd or {}) and (
+				not child_meta
+				or child_meta.has_field("manual_wastage_kg")
+				or frappe.db.has_column(child_dt, "manual_wastage_kg")
+			):
+				set_vals["manual_wastage_kg"] = flt((upd or {}).get("manual_wastage_kg") or 0)
+				row_vals["manual_wastage_kg"] = set_vals["manual_wastage_kg"]
+			if "recycle_to_next" in (upd or {}) and flag_field:
+				set_vals[flag_field] = 1 if cint((upd or {}).get("recycle_to_next")) else 0
+				row_vals[flag_field] = set_vals[flag_field]
+			flag = cint(row_vals.get(flag_field) or 0)
+			eff = _gsm_patty_effective_kg(row_vals)
+			if net_fn:
+				set_vals[net_fn] = 0.0 if flag else eff
+			if set_vals:
+				frappe.db.set_value(child_dt, rn, set_vals, update_modified=True)
+			saved += 1
+
+		spr = frappe.get_doc("Shaft Production Run", spr_name)
+		_gsm_sync_recycled_from_shaft_patty(spr)
 		try:
-			target.set(flag_field, flag)
-		except Exception:
-			setattr(target, flag_field, flag)
-		if net_fn:
-			try:
-				target.set(net_fn, 0.0 if flag else flt(tail or 0))
-			except Exception:
-				setattr(target, net_fn, 0.0 if flag else flt(tail or 0))
+			from production_entry.production_planning.doctype.shaft_production_run.shaft_production_run import (
+				_spr_recycled_wastage_fieldname,
+				_spr_recycled_child_doctype,
+			)
 
-		spr.flags._spr_incremental_roll_save = True
-		spr.save(ignore_permissions=True)
-		_gsm_publish_session_update(spr)
-		return {
-			"status": "ok",
-			"spr_name": spr_name,
-			"row_name": _cstr(getattr(target, "name", "") or ""),
-			"job_id": _cstr(getattr(target, "job_id", None) or job_id),
-			"recycle_to_next": flag,
-		}
+			rec_field = _spr_recycled_wastage_fieldname()
+			rec_dt = _spr_recycled_child_doctype()
+		except Exception:
+			rec_field, rec_dt = None, None
+		if rec_field and rec_dt:
+			frappe.db.delete(rec_dt, {"parent": spr_name, "parenttype": "Shaft Production Run"})
+			for i, row in enumerate(spr.get(rec_field) or [], 1):
+				vals = row.as_dict() if hasattr(row, "as_dict") else dict(row)
+				vals.pop("name", None)
+				vals.update(
+					{
+						"doctype": rec_dt,
+						"parent": spr_name,
+						"parenttype": "Shaft Production Run",
+						"parentfield": rec_field,
+						"idx": i,
+					}
+				)
+				frappe.get_doc(vals).db_insert()
+
+		frappe.db.commit()
+		_gsm_publish_session_update(frappe.get_doc("Shaft Production Run", spr_name))
+		return {"status": "ok", "spr_name": spr_name, "saved": saved}
 
 
 @frappe.whitelist(methods=["GET", "POST"])
-def get_gsm_spr_wastage_context(spr_name):
-	"""Fetch-only: return saved Running Patty / Recycle / Roll Waste tables from SPR."""
+def set_gsm_patty_recycle_to_next(spr_name, row_name=None, job_id=None, recycle_to_next=0, shaft_no=None):
+	"""Toggle recycle_to_next on a saved Running Patty row; sync recycle table with effective kg."""
+	from production_entry.production_planning.doctype.shaft_production_run.shaft_production_run import (
+		_spr_patty_wastage_fieldname,
+	)
+
+	spr_name = _cstr(spr_name).strip()
+	row_name = _cstr(row_name).strip()
+	job_id = _cstr(job_id).strip()
+	want_shaft = cint(shaft_no or 0)
+
+	if row_name.startswith("preview::"):
+		frappe.throw(
+			_("Cannot toggle Recycle on a preview row. Save produced rolls first so Running Patty rows exist.")
+		)
+
+	if not row_name and job_id and frappe.db.exists("Shaft Production Run", spr_name):
+		field = _spr_patty_wastage_fieldname()
+		spr = frappe.get_doc("Shaft Production Run", spr_name)
+		for row in spr.get(field) or []:
+			row_job = _cstr(getattr(row, "job_id", None) or getattr(row, "job", None) or "")
+			if row_job != job_id:
+				continue
+			row_shaft = _gsm_patty_row_shaft_no(row)
+			if want_shaft and row_shaft and row_shaft != want_shaft:
+				continue
+			row_name = _cstr(getattr(row, "name", None) or "")
+			break
+
+	if not row_name:
+		frappe.throw(_("No saved Running Patty row found for Recycle to Next."))
+
+	return save_gsm_patty_manual_wastage(
+		spr_name,
+		rows=[{"row_name": row_name, "recycle_to_next": recycle_to_next}],
+	)
+
+
+@frappe.whitelist(methods=["GET", "POST"])
+def get_gsm_spr_wastage_context(spr_name, ensure_shaft_rows=1):
+	"""Return saved Running Patty / Recycle / Roll Waste tables from SPR (optionally ensure shaft rows)."""
 	spr_name = _cstr(spr_name).strip()
 	if not spr_name or not frappe.db.exists("Shaft Production Run", spr_name):
 		frappe.throw(_("Shaft Production Run not found"))
+
+	if cint(ensure_shaft_rows):
+		try:
+			ensure_gsm_patty_shaft_rows(spr_name)
+		except Exception:
+			frappe.log_error(frappe.get_traceback(), f"ensure_gsm_patty_shaft_rows:{spr_name}")
 
 	spr = frappe.get_doc("Shaft Production Run", spr_name)
 	if cint(spr.docstatus) == 0:
@@ -6321,16 +8420,14 @@ def get_gsm_spr_wastage_context(spr_name):
 	for fieldname, child_doctype in _GSM_WASTAGE_CHILD_SPECS:
 		if fieldname in tables:
 			continue
-		tables[fieldname] = {
-			"fieldname": fieldname,
-			"child_doctype": child_doctype,
-			"columns": _gsm_child_table_columns(child_doctype),
-			"rows": [],
-			"configured": False,
+			tables[fieldname] = {
+				"fieldname": fieldname,
+				"child_doctype": child_doctype,
+				"columns": _gsm_child_table_columns(child_doctype),
+				"rows": [],
+				"configured": False,
 			"source": "spr_saved_table",
 		}
-
-	# FETCH ONLY — never substitute a server-side wastage preview.
 
 	from production_entry.production_planning.doctype.shaft_production_run.shaft_production_run import (
 		_spr_is_real_roll_item_row,
@@ -6338,11 +8435,26 @@ def get_gsm_spr_wastage_context(spr_name):
 	)
 
 	real_roll_count = sum(1 for it in (spr.items or []) if _spr_is_real_roll_item_row(it))
-	patty_rows_now = (tables.get("custom_running_patty_wastage") or {}).get("rows") or []
-	patty_kg = 0.0
-	for r in patty_rows_now:
+	order_code = _cstr(
+		getattr(spr, "custom_order_code", None)
+		or getattr(spr, "order_code", None)
+		or ""
+	)
+	if not order_code and spr.get("production_plan"):
+		order_code = _gsm_order_code_for_pp(_cstr(spr.get("production_plan")))
+
+	patty_payload = tables.get("custom_running_patty_wastage") or {}
+	enriched = []
+	for r in patty_payload.get("rows") or []:
 		row_dict = r if isinstance(r, dict) else (r.as_dict() if hasattr(r, "as_dict") else {})
-		patty_kg += _spr_patty_row_wastage_kg(row_dict or {})
+		enriched.append(_gsm_enrich_patty_row_display(spr, row_dict or {}, order_code))
+	if patty_payload:
+		patty_payload["rows"] = enriched
+		tables["custom_running_patty_wastage"] = patty_payload
+
+	patty_kg = 0.0
+	for r in enriched:
+		patty_kg += flt(r.get("effective_wastage_kg") or _spr_patty_row_wastage_kg(r) or 0)
 	recycle_rows = (tables.get("custom_recycled_wastage_details") or {}).get("rows") or []
 	warnings = []
 	if real_roll_count <= 0 and (patty_kg > 0 or recycle_rows):
@@ -6352,28 +8464,19 @@ def get_gsm_spr_wastage_context(spr_name):
 				"Save Row on GSM for each roll, then Refresh — otherwise submit will miss rolls."
 			)
 		)
-	elif real_roll_count <= 0 and not patty_rows_now:
+	elif real_roll_count <= 0 and not enriched:
 		warnings.append(
 			_(
 				"No produced rolls on this SPR yet. Enter rolls on GSM and click Save Row before relying on wastage."
 			)
 		)
-	elif patty_rows_now and patty_kg <= 0:
+	elif enriched and patty_kg <= 0:
 		warnings.append(
 			_(
 				"Running Patty rows are saved but wastage qty is 0. "
-				"Open the Shaft Production Run so existing wastage Client Scripts can fill "
-				"width_inches / meter_roll_mtrs / wastage_qty_kgs, then Refresh here."
+				"Save produced rolls on GSM, then Refresh."
 			)
 		)
-
-	order_code = _cstr(
-		getattr(spr, "custom_order_code", None)
-		or getattr(spr, "order_code", None)
-		or ""
-	)
-	if not order_code and spr.get("production_plan"):
-		order_code = _gsm_order_code_for_pp(_cstr(spr.get("production_plan")))
 
 	return {
 		"spr_name": spr_name,
@@ -6617,6 +8720,147 @@ def mark_gsm_roll_waste(spr_name, roll_payload=None, batch_no=None, row_name=Non
 
 		roll_waste_child = (spr.custom_roll_waste or [])[-1]
 		return _gsm_roll_waste_response(spr, roll_waste_child, waste_row, removed_names)
+
+
+def _gsm_production_series_head(value) -> str:
+	"""Drop a roll suffix and a trailing W (patty) or R (manual roll waste)."""
+	head = _cstr(value).strip()
+	if "/" in head:
+		head = head.split("/", 1)[0]
+	if len(head) > 1 and head[-1] in ("W", "R"):
+		head = head[:-1]
+	return head
+
+
+def _gsm_series_prefix_for_spr(spr) -> str:
+	"""Production series on this run, without a roll suffix or waste marker."""
+	prefix = _gsm_production_series_head(
+		getattr(spr, "batch_series_prefix", None)
+		or getattr(spr, "custom_batch_series_prefix", None)
+		or ""
+	)
+	if prefix:
+		return prefix
+	for row in list(spr.get("items") or []) + list(spr.get("custom_roll_waste") or []):
+		head = _gsm_production_series_head(getattr(row, "batch_no", None) or "")
+		if head:
+			return head
+	return ""
+
+
+def _gsm_next_waste_batch_no(spr) -> str:
+	"""Next manual roll-waste batch: {series}R/n. Patty wastage keeps {series}W/n."""
+	prefix = _gsm_series_prefix_for_spr(spr)
+	if not prefix:
+		frappe.throw(_("This Shaft Production Run has no batch series yet. Open the shift so a series exists, then add the waste roll."))
+	waste_root = f"{prefix}R"
+	max_n = 0
+	like = f"{waste_root}/%"
+	for table, column in (
+		("Roll Waste Row", "batch_no"),
+		("Shaft Production Run Item", "batch_no"),
+		("Batch", "name"),
+		("Batch", "batch_id"),
+	):
+		if not frappe.db.table_exists(table):
+			continue
+		if not frappe.db.has_column(table, column):
+			continue
+		rows = frappe.db.sql(
+			f"select `{column}` as bn from `tab{table}` where ifnull(`{column}`, '') like %s",
+			(like,),
+		)
+		for (bn,) in rows or []:
+			max_n = max(max_n, _gsm_roll_number_from_batch(_cstr(bn)))
+	return f"{waste_root}/{max_n + 1}"
+
+
+@frappe.whitelist(methods=["GET", "POST"])
+def add_gsm_manual_roll_waste(
+	spr_name,
+	quality=None,
+	color=None,
+	gsm=None,
+	width_inch=None,
+	meter_per_roll=None,
+	no_of_shafts=None,
+	wastage=None,
+	batch_no=None,
+):
+	"""Add a Roll Waste row that was never entered as a production roll.
+
+	Item code and item name are built from quality, colour, GSM, and width.
+	Job ID is left blank.
+	"""
+	from production_entry.production_planning.doctype.shaft_production_run.shaft_production_run import (
+		_spr_operation_lock,
+		_gsm_publish_session_update,
+	)
+	from production_entry.production_planning.fabric_item_bom import ensure_fabric_item
+
+	spr_name = _cstr(spr_name).strip()
+	quality = _cstr(quality).strip()
+	color = _cstr(color).strip()
+	gsm_val = cint(gsm)
+	width_val = flt(width_inch)
+	wastage_kg = flt(wastage)
+	# A typed production batch is not used. Manual roll waste gets {series}R/n. Patty keeps W.
+	_ = batch_no
+	if not spr_name or not frappe.db.exists("Shaft Production Run", spr_name):
+		frappe.throw(_("Shaft Production Run not found"))
+	if not quality or not color:
+		frappe.throw(_("Quality and colour are required"))
+	if gsm_val <= 0:
+		frappe.throw(_("GSM is required"))
+	if width_val <= 0:
+		frappe.throw(_("Width is required"))
+	if wastage_kg <= 0:
+		frappe.throw(_("Wastage weight is required"))
+
+	spr_meta = frappe.get_meta("Shaft Production Run")
+	if not spr_meta.has_field("custom_roll_waste"):
+		frappe.throw(_("Roll Waste table is not configured on Shaft Production Run"))
+
+	# Item code uses whole inches. 36.2 and 36.8 both follow the existing width token rule.
+	width_token = str(int(round(width_val)))
+	company = _cstr(frappe.defaults.get_global_default("company"))
+	resolved = ensure_fabric_item(company, quality, color, gsm_val, width_token)
+	item_code = _cstr(resolved.get("item_code"))
+	item_name = _cstr(resolved.get("item_name"))
+	if not item_code:
+		frappe.throw(_("Item code could not be created"))
+
+	with _spr_operation_lock(spr_name, "write", ttl_sec=120):
+		spr = frappe.get_doc("Shaft Production Run", spr_name)
+		if cint(spr.docstatus) != 0:
+			frappe.throw(_("Cannot add roll waste on a submitted Shaft Production Run"))
+		# Manual waste is not a production roll or a patty row. Batch is {series}R/n, e.g. JS-0310268R/1.
+		batch = _gsm_next_waste_batch_no(spr)
+
+		logical = {
+			"item_code": item_code,
+			"item_name": item_name,
+			"quality": quality,
+			"color": color,
+			"gsm": gsm_val,
+			"width_inch": width_val,
+			"meter_per_roll": flt(meter_per_roll),
+			"no_of_shafts": cint(no_of_shafts),
+			"wastage": wastage_kg,
+			"batch_no": batch,
+			"source_roll": batch,
+			"roll_number": _gsm_roll_number_from_batch(batch) if batch else 0,
+		}
+		waste_row = _gsm_write_child_row("Roll Waste Row", logical)
+		spr.append("custom_roll_waste", waste_row)
+		spr.flags._spr_incremental_roll_save = True
+		spr.save(ignore_permissions=True)
+		try:
+			_gsm_publish_session_update(spr)
+		except Exception:
+			pass
+		roll_waste_child = (spr.custom_roll_waste or [])[-1]
+		return _gsm_roll_waste_response(spr, roll_waste_child, waste_row, [])
 
 
 @frappe.whitelist(methods=["GET", "POST"])
@@ -7269,9 +9513,9 @@ def _purge_mix_id_from_other_plan_stores(mix_id: str, keep_date_key: str):
 			continue
 		entries = _load_mix_store_entries(date_key)
 		next_entries = [
-			e
-			for e in entries
-			if not (isinstance(e, dict) and _cstr(e.get("mix_id")).strip() == mix_id)
+			entry
+			for entry in entries
+			if not (isinstance(entry, dict) and _cstr(entry.get("mix_id")).strip() == mix_id)
 		]
 		if len(next_entries) != len(entries):
 			save_mix_roll_data(date_key, next_entries)
@@ -7627,8 +9871,14 @@ def get_gsm_mix_roll_form_options(
 		"max_shaft_inches": max_in,
 		"shaft_hint": f'Max {hint_n}" total' if max_in else "",
 		"colors": sorted(colors),
-		"qualities": ["Virgin Mix", "Eco Mix", "Deluxe Mix"],
-		"cl_types": ["Color Mix", "Beige Mix", "White Mix", "Black Mix"],
+		# Quality Master codes 115/116/117; Colour Master codes 951–954 (MB - 1001951…954).
+		"qualities": ["VIRGIN MIX", "MID MIX", "LOW QUALITY MIX"],
+		"cl_types": [
+			"MB - White Mix",
+			"MB - Black Mix",
+			"MB - Color Mix",
+			"MB - Beige Mix",
+		],
 		"date_key": _gsm_mix_store_date_key(
 			planned_date=planned_date,
 			view_scope=view_scope,
@@ -7668,10 +9918,24 @@ def upsert_gsm_mix_roll_from_entry(
 	target_unit = _normalize_mix_unit(unit)
 	color1 = _cstr(color1).strip().upper()
 	color2 = _cstr(color2).strip().upper()
-	mix_name = _cstr(mix_name).strip()
+	mix_name = _cstr(mix_name).strip().upper()
 	quality = _cstr(quality).strip()
 	cl_type = _cstr(cl_type).strip()
 	shaft = _cstr(shaft).strip()
+	# Canonical shaft format: 32" + 32" + 32"
+	if shaft:
+		parts = [p.strip() for p in shaft.split("+") if _cstr(p).strip()]
+		widths = []
+		for part in parts:
+			cleaned = _cstr(part).replace('"', "").replace("″", "").replace("'", "").strip()
+			try:
+				w = flt(cleaned)
+			except Exception:
+				w = 0
+			if w <= 0:
+				frappe.throw(_('Shaft Details must look like 32" + 32" + 32"'))
+			widths.append(str(int(w)) if abs(w - int(w)) < 1e-9 else _cstr(w).rstrip("0").rstrip("."))
+		shaft = " + ".join(f'{w}"' for w in widths)
 	gsm_val = flt(gsm)
 	no_of_shaft = max(cint(no_of_shaft) or 1, 1)
 	kg_val = flt(kg)
@@ -7913,6 +10177,10 @@ def activate_gsm_mix_roll_for_session(
 			spr.custom_unit = unit
 			if not _cstr(spr.custom_order_code).strip():
 				spr.custom_order_code = _cstr(mix_entry.get("mixName") or "")
+			# Always reset mix SPR label to Default (never keep previous fabric order label).
+			wanted = normalize_label_template_link("Default") or "Default"
+			if _cstr(spr.custom_label).strip() != wanted:
+				spr.custom_label = wanted
 			spr.save(ignore_permissions=True)
 			frappe.db.commit()
 
@@ -7929,6 +10197,13 @@ def activate_gsm_mix_roll_for_session(
 		_sync_mix_roll_spr_name_in_store(date_key, mix_entry, spr_name)
 
 	_stamp_mix_job_on_spr(spr_name, mix_job_id)
+	spr = frappe.get_doc("Shaft Production Run", spr_name)
+	# Ensure newly created mix SPRs also land on Default if create path skipped it.
+	wanted = normalize_label_template_link("Default") or "Default"
+	if _cstr(spr.custom_label).strip() != wanted:
+		spr.custom_label = wanted
+		spr.save(ignore_permissions=True)
+		frappe.db.commit()
 	spr = frappe.get_doc("Shaft Production Run", spr_name)
 	rolls = _gsm_serialize_spr_roll_lines_for_grid(spr)
 	return {
