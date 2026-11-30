@@ -43,7 +43,8 @@ if wh_val and wh_val != "All":
     values["warehouse"] = wh_val
 
 # Unit Filter (case-insensitive: Unit 1 == UNIT 1)
-_unit_expr = (
+# Note: Frappe report safe_exec forbids names starting with "_"
+unit_expr = (
 	"COALESCE(NULLIF(pp.custom_unit, ''), NULLIF(se.custom_unit, ''), NULLIF(wo.custom_unit, ''), "
 	"NULLIF(wo.custom_unit_, ''), CASE "
 	"WHEN stock.warehouse LIKE '%%Unit 1%%' OR stock.warehouse LIKE '%%UNIT 1%%' THEN 'Unit 1' "
@@ -55,7 +56,7 @@ _unit_expr = (
 unit_val = (filters.get("unit") or "").strip()
 if unit_val and unit_val != "All":
 	conditions.append(
-		"UPPER(REPLACE(IFNULL(" + _unit_expr + ", ''), ' ', '')) = UPPER(REPLACE(%(unit)s, ' ', ''))"
+		"UPPER(REPLACE(IFNULL(" + unit_expr + ", ''), ' ', '')) = UPPER(REPLACE(%(unit)s, ' ', ''))"
 	)
 	values["unit"] = unit_val
 
